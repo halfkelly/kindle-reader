@@ -248,7 +248,8 @@ def connect(cfg: dict):
 
 def check(imap, cfg: dict) -> int:
     """Handle every new email to the inbox address; return how many were handled."""
-    query = f"to:{cfg['INBOX_ADDRESS'].lower()} newer_than:14d"
+    # -in:drafts: Gmail saves drafts while you type, and they are addressed to the inbox too.
+    query = f"to:{cfg['INBOX_ADDRESS'].lower()} -in:drafts newer_than:14d"
     typ, data = imap.uid("SEARCH", "X-GM-RAW", f'"{query}"')
     if typ != "OK":
         raise imaplib.IMAP4.error(f"search failed: {data}")
@@ -256,8 +257,8 @@ def check(imap, cfg: dict) -> int:
     for uid in (data[0] or b"").split():
         typ, got = imap.uid("FETCH", uid, "(X-GM-LABELS)")
         blob = b" ".join(x if isinstance(x, bytes) else b" ".join(x) for x in got or [] if x)
-        if any(label.encode() in blob for label in LABELS.values()):
-            continue
+        if any(label.encode() in blob for label in LABELS.values()) or b"\\Draft" in blob:
+            continue  # already handled, or still a draft being written
         handle(imap, uid, cfg)
         handled += 1
     return handled
