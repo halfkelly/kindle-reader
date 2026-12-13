@@ -8,6 +8,10 @@ rebuilt so it can be resent. Layout on disk:
         items/007-some-title/meta.json
         images/a007-img001.jpg           article 7's images (the prefix keeps articles apart)
         book.html, cover.jpg, <magazine>-<YYYY-MM>.epub   regenerated on every change
+        sent.json                         the last version emailed to the Kindle
+
+Amazon keeps every emailed copy as a separate document, so each edition's title carries a version
+and date, e.g. "Reading Digest — December 2026 (v3 · 13 Dec)", to tell old copies apart.
 
 An issue that would get too big to email continues in a "<YYYY-MM>-part2" folder.
 """
@@ -140,6 +144,21 @@ def _fill(result: AddResult, folder: Path, name: str) -> None:
     result.epub, result.title, result.stats = _rebuild(folder, name)
 
 
+def sent_version(folder: Path) -> int:
+    try:
+        return int(json.loads((folder / "sent.json").read_text(encoding="utf-8"))["version"])
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
+def mark_sent(epub: Path, version: int) -> None:
+    """Record that this edition reached the Kindle, so the next one gets the next version number."""
+    with library_lock():
+        if version > sent_version(epub.parent):
+            data = {"version": version, "sent": dt.datetime.now().isoformat(timespec="seconds")}
+            (epub.parent / "sent.json").write_text(json.dumps(data), encoding="utf-8")
+
+
 def rebuild_issue(name: str, month: str = "") -> tuple[Path, str, dict]:
     """Rebuild a month's issue (its latest part) from its article files, e.g. after hand edits."""
     return rebuild_folder(issue_folder(name, month), name)
@@ -162,21 +181,27 @@ def _rebuild(folder: Path, name: str, allow_shrink: bool = True) -> tuple[Path, 
     year, month = (int(x) for x in folder.name[:7].split("-"))
     month_name = dt.date(year, month, 1).strftime("%B")
     part = part_number(folder)
-    label = f"{month_name} {year}" + (f" (Part {part})" if part > 1 else "")
+    label = f"{month_name} {year}" + (f", Part {part}" if part > 1 else "")
     n = len(articles)
+    today = dt.date.today()
+    version = sent_version(folder) + 1  # only an edition that is actually sent uses up a number
+    edition = f"v{version} · {today.day} {today:%b}"
     meta = {
-        "title": f"{name} — {label}",
+        "title": f"{name} — {label} ({edition})",
         "author": name,
         "lang": metas[-1].get("lang") or "en",
         "key": f"{slugify(name)}-{folder.name}",
-        "subtitle": f"{n} article{'s' if n != 1 else ''} · updated {nice_date(dt.date.today().isoformat())}",
+        "subtitle": f"Version {version} · {n} article{'s' if n != 1 else ''} · updated {nice_date(today.isoformat())}",
     }
     write_book_html(folder / "book.html", meta, body)
     latest = [m["title"] for m in reversed(metas)][:5]
-    cover = make_magazine_cover(name, month_name + (f" · Part {part}" if part > 1 else ""), str(year), latest, n)
+    cover = make_magazine_cover(
+        name, month_name + (f" · Part {part}" if part > 1 else ""), str(year), latest, n, edition
+    )
     epub = folder / f"{slugify(name)}-{folder.name}.epub"
     stats = build(folder, meta, body, epub, start_at_last=True, cover=cover, title_page=True)
     stats["articles"] = n
+    stats["version"] = version
     if stats["bytes"] > SHRINK_AT and allow_shrink and (folder / "images").is_dir():
         shrink_images(folder / "images")
         return _rebuild(folder, name, allow_shrink=False)

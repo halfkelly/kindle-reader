@@ -209,6 +209,7 @@ def process(req: Request, cfg: dict, workdir: Path) -> tuple[str, str]:
         if result.added:
             try:
                 mail.send(result.epub, result.title, cfg)
+                magazine.mark_sent(result.epub, result.stats["version"])
                 done.append(
                     f"\n{result.title} ({plural(result.stats['articles'], 'article')}) is on its way to your Kindle. "
                     "It opens at the newest article."

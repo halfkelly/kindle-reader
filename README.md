@@ -51,9 +51,11 @@ resent issue starts where the new reading is. If an issue grows past about 18 MB
 are made smaller. If it would still be too big to email (about 23 MB), new articles continue
 in a "Part 2" of the month. The magazine's name comes from `MAGAZINE_NAME` in the config.
 
-Resending an issue doesn't edit the copy already on the Kindle; Amazon delivers a new
-document. Older copies of the same issue may pile up in the Kindle library, so delete them
-there when they do.
+Resending an issue doesn't edit the copy already on the Kindle: Amazon keeps every emailed
+copy as a separate document. So each edition's title carries a version and the date, such as
+"Reading Digest — December 2026 (v3 · 13 Dec)" (also shown on the cover), and older copies
+are easy to spot and delete. The version only goes up when an edition is actually sent; the
+last one sent is recorded in the issue's `sent.json`.
 
 ## Email it in (from your phone or any computer)
 

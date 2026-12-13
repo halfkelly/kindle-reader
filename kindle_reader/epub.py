@@ -360,7 +360,7 @@ def make_cover(title: str, meta: dict) -> bytes:
     return buf.getvalue()
 
 
-def make_magazine_cover(name: str, month: str, year: str, latest: list[str], count: int) -> bytes:
+def make_magazine_cover(name: str, month: str, year: str, latest: list[str], count: int, edition: str = "") -> bytes:
     """An issue cover: magazine name, the month in big type, and the newest article titles."""
     from PIL import Image, ImageDraw
 
@@ -393,7 +393,7 @@ def make_magazine_cover(name: str, month: str, year: str, latest: list[str], cou
             d.text((margin + 50, y), line, font=f, fill=ink)
             y += 80
         y += 36
-    label = f"{count} article{'s' if count != 1 else ''}"
+    label = f"{count} article{'s' if count != 1 else ''}" + (f"  ·  {edition}" if edition else "")
     d.text((margin, H - 250), label, font=font(SERIF, 60, label), fill=soft)
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=88)

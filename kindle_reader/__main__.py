@@ -126,14 +126,17 @@ def main(argv=None) -> int:
         return 2
 
     status = 0
+    version = 0  # set when sending a magazine edition, so it can be recorded once it's sent
     try:
         first = Path(args.sources[0]).expanduser() if args.sources else None
         if args.issue is not None:
             epub, title, stats = magazine.rebuild_issue(name, "" if args.issue == "current" else args.issue)
             report_issue(epub, title, stats)
+            version = stats["version"]
         elif len(args.sources) == 1 and first.is_dir() and (first / "items").is_dir():
             epub, title, stats = magazine.rebuild_folder(first, name)
             report_issue(epub, title, stats)
+            version = stats["version"]
         elif len(args.sources) == 1 and args.sources[0].lower().endswith(".epub"):
             if not first.is_file():
                 raise SourceError(f"File not found: {first}")
@@ -151,6 +154,7 @@ def main(argv=None) -> int:
             status = 1 if result.failed else 0
             epub, title = result.epub, result.title
             report_issue(epub, title, result.stats)
+            version = result.stats["version"]
     except (SourceError, BuildError) as e:
         print(f"✗ {e}")
         return 2
@@ -169,6 +173,8 @@ def main(argv=None) -> int:
     except mail.SendError as e:
         print(f"✗ Not sent: {e}")
         return 1
+    if version:
+        magazine.mark_sent(epub, version)
     print(f"✓ Emailed to {cfg['KINDLE_EMAIL']}. It usually shows up on the Kindle within a few minutes.")
     return status
 
