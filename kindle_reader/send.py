@@ -29,6 +29,14 @@ SMTP_PASSWORD=
 
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=465
+
+# Email-in (./kindle --watch): links and files sent to INBOX_ADDRESS from one of the
+# ALLOWED_SENDERS (comma-separated) are added to this month's issue of MAGAZINE_NAME.
+# INBOX_ADDRESS must arrive in SMTP_USER's mailbox; on Gmail, name+kindle@gmail.com does.
+INBOX_ADDRESS=
+ALLOWED_SENDERS=
+IMAP_HOST=imap.gmail.com
+MAGAZINE_NAME=Reading Digest
 """
 REQUIRED = ("KINDLE_EMAIL", "SMTP_USER", "SMTP_PASSWORD")
 
@@ -101,6 +109,10 @@ def save_config(updates: dict) -> None:
     CONFIG.chmod(0o600)
 
 
+def magazine_name(cfg: dict) -> str:
+    return (cfg.get("MAGAZINE_NAME") or "Reading Digest").strip()
+
+
 def missing(cfg: dict) -> list[str]:
     return [k for k in REQUIRED if not cfg.get(k)]
 
@@ -129,6 +141,28 @@ def _connect(cfg: dict) -> smtplib.SMTP:
 def check(cfg: dict) -> None:
     """Log in to the mail server without sending anything."""
     _connect(cfg).quit()
+
+
+def reply(to: str, subject: str, body: str, cfg: dict, in_reply_to: str = "", references: str = "") -> None:
+    """Send a short plain-text reply that Gmail threads with the original email."""
+    msg = EmailMessage()
+    msg["From"] = cfg["SMTP_USER"]
+    msg["To"] = to
+    msg["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = f"{references} {in_reply_to}".strip()
+    msg.set_content(body)
+    server = _connect(cfg)
+    try:
+        server.send_message(msg)
+    except smtplib.SMTPException as e:
+        raise SendError(f"The reply didn't go through: {e}") from e
+    finally:
+        try:
+            server.quit()
+        except smtplib.SMTPException:
+            pass
 
 
 def send(epub: Path, title: str, cfg: dict) -> None:

@@ -42,6 +42,7 @@ class Draft:
     lang: str = ""
     base: str = ""  # URL or directory that relative image paths are resolved against
     url: str = ""  # the web address, if known; used for links and as an image fallback
+    all_images_content: bool = False  # True for PDFs: thin images are equations, not page decoration
     notes: list[str] = field(default_factory=list)
 
 
@@ -85,8 +86,14 @@ def http_get(url: str, *, uas=(UA, BOT_UA), timeout: int = 40, stream: bool = Fa
 def fetch(url: str, timeout: int = 40) -> requests.Response:
     try:
         r = http_get(url, timeout=timeout)
+    except requests.Timeout as e:
+        raise SourceError(f"{urlparse(url).netloc} took too long to respond. Try again later.") from e
+    except requests.ConnectionError as e:
+        raise SourceError(
+            f"Couldn't reach {urlparse(url).netloc}. The address may be mistyped, or the site is down."
+        ) from e
     except requests.RequestException as e:
-        raise SourceError(f"Couldn't download {url}: {e}") from e
+        raise SourceError(f"Couldn't download {url}: {type(e).__name__}") from e
     if r.status_code in (401, 402, 403, 429):
         raise SourceError(
             f"{url} refused the download (HTTP {r.status_code}). If it needs a login or "
@@ -336,4 +343,5 @@ def load_pdf(path: Path, tmpdir: Path) -> Draft:
         author=(meta.get("author") or "").strip(),
         source=path.name,
         base=str(folder),
+        all_images_content=True,
     )

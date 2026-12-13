@@ -12,6 +12,7 @@ import hashlib
 import html
 import io
 import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
@@ -49,6 +50,12 @@ BLOCK = {
 CLASSES = {"byline", "caption", "figure"}
 MAX_IMAGES = 150
 BAD_XML_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+
+
+def slugify(s: str, maxlen: int = 60) -> str:
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-").lower()
+    return s[:maxlen].rstrip("-") or "document"
 
 
 def norm(s: str | None) -> str:
@@ -225,8 +232,8 @@ def resolve(src: str, base: str, url: str):
     return ("url", urljoin(web, src)) if web else None
 
 
-def encode_image(data: bytes) -> tuple[bytes, str] | None:
-    """Re-encode an image for e-ink: JPEG or PNG, no transparency, at most 1400x1800."""
+def encode_image(data: bytes, max_px: int = 1400, quality: int = 82, drop_strips: bool = True) -> tuple[bytes, str] | None:
+    """Re-encode an image for e-ink: JPEG or PNG, no transparency, at most max_px wide."""
     from PIL import Image, ImageOps
 
     try:
@@ -237,8 +244,8 @@ def encode_image(data: bytes) -> tuple[bytes, str] | None:
         short, long = sorted(im.size)
         if im.width * im.height < 48 * 48 or short < 10:
             return None  # tracking pixels, spacers, icons
-        if short < 100 and long >= 4 * short:
-            return None  # thin strips: banners, rules, titles drawn as images
+        if drop_strips and short < 100 and long >= 4 * short:
+            return None  # thin strips on web pages: banners, rules, titles drawn as images
         im = ImageOps.exif_transpose(im)
         if im.mode in ("P", "PA", "LA", "La"):
             im = im.convert("RGBA")
@@ -248,24 +255,44 @@ def encode_image(data: bytes) -> tuple[bytes, str] | None:
             im = flat
         elif im.mode not in ("RGB", "L"):
             im = im.convert("RGB")
-        im.thumbnail((1400, 1800), Image.LANCZOS)
+        im.thumbnail((max_px, int(max_px * 9 / 7)), Image.LANCZOS)
         if src_format in ("PNG", "GIF", "BMP"):  # usually diagrams or screenshots: keep edges sharp
             buf = io.BytesIO()
             im.save(buf, "PNG", optimize=True)
             if buf.tell() <= 700_000:
                 return buf.getvalue(), "png"
         buf = io.BytesIO()
-        im.save(buf, "JPEG", quality=82, optimize=True)
+        im.save(buf, "JPEG", quality=quality, optimize=True)
         return buf.getvalue(), "jpg"
     except Exception:  # Pillow raises many kinds of errors for unreadable images (SVG, AVIF, ...)
         return None
 
 
+def shrink_images(folder: Path, max_px: int = 1000, quality: int = 70) -> None:
+    """Re-encode the images in a folder smaller, keeping their names (used to fit email size limits)."""
+    from PIL import Image
+
+    for path in sorted(folder.glob("*")):
+        try:
+            im = Image.open(path)
+            im.load()
+            if max(im.size) <= max_px:
+                continue  # already small: re-encoding again would only lose quality
+            im.thumbnail((max_px, int(max_px * 9 / 7)), Image.LANCZOS)
+            if path.suffix == ".png":
+                im.save(path, "PNG", optimize=True)
+            else:
+                im.convert("RGB").save(path, "JPEG", quality=quality, optimize=True)
+        except Exception:  # leave an image alone rather than lose it
+            continue
+
+
 class ImageStore:
     """Downloads or reads each image once, re-encodes it and saves it in the book folder."""
 
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, prefix: str = ""):
         self.folder = folder
+        self.prefix = prefix  # keeps names unique when several articles share one images/ folder
         self.session = requests.Session()
         self.cache: dict = {}  # resolved source -> "images/name" or None
         self.by_hash: dict[str, str] = {}
@@ -291,28 +318,28 @@ class ImageStore:
         except Exception:  # network errors, bad base64, unreadable files: skip the image
             return None
 
-    def _store(self, data: bytes | None) -> str | None:
+    def _store(self, data: bytes | None, drop_strips: bool = True) -> str | None:
         if not data or len(self.by_hash) >= MAX_IMAGES:
             return None
-        encoded = encode_image(data)
+        encoded = encode_image(data, drop_strips=drop_strips)
         if not encoded:
             return None
         blob, ext = encoded
         digest = hashlib.sha1(blob).hexdigest()
         if digest not in self.by_hash:
             self.folder.mkdir(parents=True, exist_ok=True)
-            name = f"img{len(self.by_hash) + 1:03d}.{ext}"
+            name = f"{self.prefix}img{len(self.by_hash) + 1:03d}.{ext}"
             (self.folder / name).write_bytes(blob)
             self.by_hash[digest] = f"images/{name}"
         return self.by_hash[digest]
 
-    def localize(self, body, base: str, url: str) -> None:
+    def localize(self, body, base: str, url: str, drop_strips: bool = True) -> None:
         imgs = list(body.iter("img"))
         keys = {img: resolve(img.get("src", ""), base, url) for img in imgs}
         todo = list({k for k in keys.values() if k and k not in self.cache})
         with ThreadPoolExecutor(4) as pool:
             for key, data in zip(todo, pool.map(self._load, todo)):
-                self.cache[key] = self._store(data)
+                self.cache[key] = self._store(data, drop_strips)
         for img in imgs:
             rel = self.cache.get(keys[img]) if keys[img] else None
             if rel:
@@ -376,9 +403,10 @@ def arrange_single(body, title: str, mode: str) -> None:
         body.insert(0, h1)
 
 
-def arrange_part(body, draft: Draft) -> None:
-    """One of several sources: it becomes a single chapter with its own byline."""
-    drop_title_heading(body, draft.title)
+def arrange_part(body, draft: Draft, title: str = "") -> None:
+    """One of several sources (or a magazine article): a single chapter with its own byline."""
+    title = title or draft.title
+    drop_title_heading(body, title)
     levels = [int(h.tag[1]) for h in body.iter(*HEADINGS)]
     if levels:
         shift_headings(body, min(levels) - 2, lo=2)
@@ -387,7 +415,7 @@ def arrange_part(body, draft: Draft) -> None:
     )
     if line is not None:
         body.insert(0, line)
-    h1 = E("h1", draft.title)
+    h1 = E("h1", title)
     h1.tail = "\n"
     body.insert(0, h1)
 
@@ -426,7 +454,7 @@ def prepare(draft: Draft, images: ImageStore):
     link_base = draft.url or (draft.base if draft.base.startswith("http") else "")
     clean(body, link_base)
     wrap_inline_runs(body)
-    images.localize(body, draft.base, draft.url)
+    images.localize(body, draft.base, draft.url, drop_strips=not draft.all_images_content)
     tidy(body)
     return body
 
@@ -462,6 +490,30 @@ def make_book(drafts: list[Draft], folder: Path, mode: str = "auto", title: str 
         }
     meta["images"] = str(images.count)
     meta["images_dropped"] = str(images.dropped)
+    return meta, body
+
+
+def make_article(draft: Draft, folder: Path, image_prefix: str, title: str = "", author: str = ""):
+    """One magazine article: <h1> title, byline, then the content with headings from <h2> down.
+
+    Images go into folder/images with image_prefix so articles sharing the folder never collide.
+    """
+    images = ImageStore(folder / "images", prefix=image_prefix)
+    body = prepare(draft, images)
+    if author:
+        draft.author = author
+    arrange_part(body, draft, title)
+    meta = {
+        "title": title or draft.title,
+        "author": draft.author,
+        "date": draft.date,
+        "source": draft.source,
+        "site": draft.site,
+        "lang": draft.lang,
+        "words": len(body.text_content().split()),
+        "images": images.count,
+        "images_dropped": images.dropped,
+    }
     return meta, body
 
 

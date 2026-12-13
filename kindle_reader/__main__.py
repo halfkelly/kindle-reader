@@ -7,22 +7,14 @@ import re
 import shutil
 import sys
 import tempfile
-import unicodedata
 from pathlib import Path
 
+from . import magazine
 from . import send as mail
-from .book import is_book_html, make_book, read_book_html, write_book_html
+from .book import is_book_html, make_book, read_book_html, slugify, write_book_html
 from .epub import BuildError, build
+from .magazine import LIBRARY, ROOT
 from .sources import SourceError, load
-
-ROOT = Path(__file__).resolve().parent.parent
-LIBRARY = ROOT / "library"
-
-
-def slugify(s: str, maxlen: int = 60) -> str:
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
-    s = re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-").lower()
-    return s[:maxlen].rstrip("-") or "document"
 
 
 def pick_folder(slug: str, key: str) -> Path:
@@ -36,7 +28,10 @@ def pick_folder(slug: str, key: str) -> Path:
 
 
 def rebuild_target(src: str) -> Path | None:
+    """A standalone book's folder or book.html, to rebuild after hand edits."""
     p = Path(src).expanduser()
+    if p.is_dir() and (p / "items").is_dir():
+        return None  # a magazine issue, handled separately
     if p.is_dir() and (p / "book.html").is_file():
         return p / "book.html"
     if p.is_file() and p.suffix.lower() in (".html", ".htm") and is_book_html(p):
@@ -71,29 +66,45 @@ def preview(epub: Path, pages: int) -> list[Path]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="kindle",
-        description="Turn web pages, PDFs, HTML, markdown or text into a clean EPUB and email it to your Kindle.",
+        description="Turn web pages, PDFs, HTML, markdown or text into clean EPUBs and email them to your Kindle. "
+        "By default each source becomes an article in this month's issue of your monthly magazine.",
     )
     ap.add_argument(
         "sources",
         nargs="*",
-        help="URLs or files (.pdf .html .md .txt). Several make one book, a chapter each. "
-        "A library folder (or its book.html) is rebuilt after edits. An .epub is sent as it is.",
+        help="URLs or files (.pdf .html .md .txt), each added as an article to this month's issue. "
+        "An issue or book folder in library/ is rebuilt after hand edits. An .epub is sent as it is.",
     )
-    ap.add_argument("-t", "--title", default="", help="book title (default: the source's own)")
+    ap.add_argument("-t", "--title", default="", help="title (default: the source's own)")
     ap.add_argument("-a", "--author", default="", help="author (default: the source's own)")
+    ap.add_argument(
+        "--book",
+        action="store_true",
+        help="make a standalone book instead of adding to the monthly issue (several sources: one book, a chapter each)",
+    )
     ap.add_argument(
         "--chapters",
         choices=["auto", "split", "single"],
         default="auto",
-        help="split at the top headings: auto (long documents only), always, or never",
+        help="for --book: split at the top headings: auto (long documents only), always, or never",
+    )
+    ap.add_argument(
+        "--issue",
+        nargs="?",
+        const="current",
+        metavar="YYYY-MM",
+        help="rebuild this month's issue (or YYYY-MM's) from its article files and resend it",
     )
     ap.add_argument("-n", "--no-send", action="store_true", help="build the EPUB but don't email it")
     ap.add_argument("--preview", type=int, metavar="N", default=0, help="also render the first N pages as PNGs")
+    ap.add_argument("--watch", action="store_true", help="keep checking the inbox address for emailed links and files")
+    ap.add_argument("--once", action="store_true", help="with --watch: check the inbox once, then exit")
     ap.add_argument("--check", action="store_true", help="test the email settings without sending anything")
     ap.add_argument("--setup", action="store_true", help="enter the email settings (asks; the password stays hidden)")
     args = ap.parse_args(argv)
 
     cfg = mail.load_config()
+    name = mail.magazine_name(cfg)
     if args.setup:
         return setup(cfg)
     if args.check:
@@ -106,18 +117,40 @@ def main(argv=None) -> int:
             return 1
         print(f"✓ Email settings work. Books will go from {cfg['SMTP_USER']} to {cfg['KINDLE_EMAIL']}.")
         return 0
-    if not args.sources:
+    if args.watch:
+        from .inbox import watch
+
+        return watch(cfg, once=args.once)
+    if args.issue is None and not args.sources:
         ap.print_help()
         return 2
 
+    status = 0
     try:
-        if len(args.sources) == 1 and args.sources[0].lower().endswith(".epub"):
-            epub = Path(args.sources[0]).expanduser()
-            if not epub.is_file():
-                raise SourceError(f"File not found: {epub}")
-            title = args.title or epub.stem
-        else:
+        first = Path(args.sources[0]).expanduser() if args.sources else None
+        if args.issue is not None:
+            epub, title, stats = magazine.rebuild_issue(name, "" if args.issue == "current" else args.issue)
+            report_issue(epub, title, stats)
+        elif len(args.sources) == 1 and first.is_dir() and (first / "items").is_dir():
+            epub, title, stats = magazine.rebuild_folder(first, name)
+            report_issue(epub, title, stats)
+        elif len(args.sources) == 1 and args.sources[0].lower().endswith(".epub"):
+            if not first.is_file():
+                raise SourceError(f"File not found: {first}")
+            epub, title = first, args.title or first.stem
+        elif args.book or (len(args.sources) == 1 and rebuild_target(args.sources[0])):
             epub, title = convert(args)
+        else:
+            result = magazine.add(args.sources, name, args.title, args.author)
+            for meta in result.added:
+                print(f"✓ Added \"{meta['title']}\" (article {meta['number']}, {meta['words']:,} words)")
+            for src, reason in result.failed:
+                print(f"✗ {src}: {reason}")
+            if not result.added:
+                return 2
+            status = 1 if result.failed else 0
+            epub, title = result.epub, result.title
+            report_issue(epub, title, result.stats)
     except (SourceError, BuildError) as e:
         print(f"✗ {e}")
         return 2
@@ -128,7 +161,7 @@ def main(argv=None) -> int:
 
     if args.no_send:
         print("  Not sent (--no-send).")
-        return 0
+        return status
     if missing(cfg):
         return 1
     try:
@@ -137,7 +170,15 @@ def main(argv=None) -> int:
         print(f"✗ Not sent: {e}")
         return 1
     print(f"✓ Emailed to {cfg['KINDLE_EMAIL']}. It usually shows up on the Kindle within a few minutes.")
-    return 0
+    return status
+
+
+def report_issue(epub: Path, title: str, stats: dict) -> None:
+    print(f"✓ Built {rel(epub)}")
+    print(
+        f"  \"{title}\": {stats['articles']} article(s), {stats['words']:,} words, "
+        f"{stats['images']} image(s), {stats['bytes'] / 1024:,.0f} KB"
+    )
 
 
 def setup(cfg: dict) -> int:
@@ -191,8 +232,32 @@ def setup(cfg: dict) -> int:
     if not password:
         print("✗ No password entered; nothing saved.")
         return 1
+    print("\nEmail-in: links and files emailed to the inbox address are added to your monthly issue.")
+    cfg.setdefault("INBOX_ADDRESS", "")
+    cfg["INBOX_ADDRESS"] = cfg["INBOX_ADDRESS"] or sender.replace("@", "+kindle@", 1)
+    inbox = ask(
+        "Inbox address (must reach the sending mailbox; +something works on Gmail)",
+        "INBOX_ADDRESS",
+        lambda v: None if re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", v, re.I) else "That isn't an email address.",
+    )
+    cfg["ALLOWED_SENDERS"] = cfg.get("ALLOWED_SENDERS") or sender
+    allowed = ask(
+        "Addresses allowed to send things in (comma-separated)",
+        "ALLOWED_SENDERS",
+        lambda v: None
+        if v and all(re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", a.strip(), re.I) for a in v.split(","))
+        else "Give one or more email addresses, separated by commas.",
+    )
     mail.save_config(
-        {"KINDLE_EMAIL": kindle, "SMTP_USER": sender, "SMTP_PASSWORD": password, "SMTP_HOST": host, "SMTP_PORT": str(port)}
+        {
+            "KINDLE_EMAIL": kindle,
+            "SMTP_USER": sender,
+            "SMTP_PASSWORD": password,
+            "SMTP_HOST": host,
+            "SMTP_PORT": str(port),
+            "INBOX_ADDRESS": inbox,
+            "ALLOWED_SENDERS": ",".join(a.strip().lower() for a in allowed.split(",")),
+        }
     )
     print(f"\nSaved to {mail.CONFIG} (only your account can read it). Testing the login…")
     cfg = mail.load_config()

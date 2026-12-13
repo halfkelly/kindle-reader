@@ -88,8 +88,22 @@ def split_chapters(body):
     return pre, chapters
 
 
-def build(folder: Path, meta: dict, body, out: Path) -> dict:
-    """Write the EPUB to `out`. `body` is book.html's <body>; images live in folder/images."""
+def build(
+    folder: Path,
+    meta: dict,
+    body,
+    out: Path,
+    *,
+    start_at_last: bool = False,
+    cover: bytes | None = None,
+    title_page: bool = False,
+) -> dict:
+    """Write the EPUB to `out`. `body` is book.html's <body>; images live in folder/images.
+
+    start_at_last: open the book at its newest (last) chapter, for magazine issues.
+    cover: JPEG bytes to use instead of the generated title cover.
+    title_page: add a title page even when there is only one chapter.
+    """
     title = meta.get("title") or "Untitled"
     lang = meta.get("lang") or "en"
     if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", lang):
@@ -107,8 +121,11 @@ def build(folder: Path, meta: dict, body, out: Path) -> dict:
     pre, chapters = split_chapters(body)
     if not chapters:
         chapters, pre = [[E("h1", title)] + pre], []
-    single = len(chapters) == 1
+    single = len(chapters) == 1 and not title_page
     line = byline(meta)
+    if meta.get("subtitle"):  # e.g. "12 articles · updated 13 December 2026" on an issue's title page
+        line = E("p", meta["subtitle"])
+        line.set("class", "byline")
 
     files: list[tuple[str, str]] = []  # (href inside OEBPS, xhtml)
     toc: list[tuple[str, str, list]] = []  # (href, label, [(anchor, label)])
@@ -133,10 +150,10 @@ def build(folder: Path, meta: dict, body, out: Path) -> dict:
         label = norm(els[0].text_content())[:120] or f"Chapter {n}"
         files.append((href, page(label, "".join(to_xhtml(e) for e in els), lang)))
         toc.append((href, label, subs))
-    first_chapter = "text/c001.xhtml"
+    first_chapter = f"text/c{len(chapters) if start_at_last else 1:03d}.xhtml"
 
     book_id = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, meta.get("key") or title))
-    cover = make_cover(title, meta)
+    cover = cover or make_cover(title, meta)
     (folder / "cover.jpg").write_bytes(cover)
 
     nav = nav_page(title, toc, lang, first_chapter)
@@ -338,6 +355,46 @@ def make_cover(title: str, meta: dict) -> bytes:
         lines = wrap(bottom, f, box_w)[:2]
         for i, line in enumerate(lines):
             d.text((margin, H - 300 + i * 76 - (len(lines) - 1) * 76), line, font=f, fill=(215, 208, 190))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=88)
+    return buf.getvalue()
+
+
+def make_magazine_cover(name: str, month: str, year: str, latest: list[str], count: int) -> bytes:
+    """An issue cover: magazine name, the month in big type, and the newest article titles."""
+    from PIL import Image, ImageDraw
+
+    W, H, margin = 1600, 2560, 150
+    bg = PALETTE[(int(year) * 12 + len(month)) % len(PALETTE)]
+    im = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(im)
+    ink, soft, accent = (250, 248, 240), (215, 208, 190), (235, 225, 200)
+    kicker = name.upper()
+    f = font(SERIF_BOLD, 96, kicker)
+    while f.getlength(kicker) > W - 2 * margin and f.size > 40:
+        f = font(SERIF_BOLD, f.size - 6, kicker)
+    d.text((margin, 220), kicker, font=f, fill=accent)
+    d.rectangle([margin, 370, W - margin, 380], fill=accent)
+    d.text((margin, 440), month, font=font(SERIF_BOLD, 250, month), fill=ink)
+    d.text((margin, 720), year, font=font(SERIF, 150, year), fill=soft)
+    y = 1010
+    d.text((margin, y), "IN THIS ISSUE", font=font(SERIF_BOLD, 54), fill=accent)
+    y += 110
+    f = font(SERIF, 64, " ".join(latest))
+    for title in latest:
+        lines = wrap(title, f, W - 2 * margin - 50)
+        if len(lines) > 2:
+            lines = lines[:2]
+            lines[1] = lines[1].rstrip(" ,.;:") + "…"
+        if y + 80 * len(lines) > H - 330:
+            break
+        d.text((margin, y), "•", font=f, fill=accent)
+        for line in lines:
+            d.text((margin + 50, y), line, font=f, fill=ink)
+            y += 80
+        y += 36
+    label = f"{count} article{'s' if count != 1 else ''}"
+    d.text((margin, H - 250), label, font=font(SERIF, 60, label), fill=soft)
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=88)
     return buf.getvalue()
