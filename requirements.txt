@@ -1,0 +1,8 @@
+# Versions this was tested with.
+trafilatura==2.4.0
+pymupdf==2.2
+pymupdf4llm==2.2
+pymupdf_layout==2.2
+pillow==13.0.0
+requests==2.34.2
+Markdown==3.11.4

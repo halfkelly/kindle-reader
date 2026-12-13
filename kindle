@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Turn a web page, PDF, HTML, markdown or text file into an EPUB and email it to the Kindle.
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+PYTHONPATH="$DIR" exec "$DIR/.venv/bin/python" -m kindle_reader "$@"

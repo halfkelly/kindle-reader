@@ -1,0 +1,8 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Personal reading: converted books and things written to read. Not for the repo.
+library/
+writing/
