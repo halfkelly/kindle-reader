@@ -1,7 +1,7 @@
 """Email-in: links and files mailed to the inbox address are added to this month's issue.
 
 `./kindle --watch` keeps an IMAP connection to the sending account's mailbox and, every 30 seconds,
-looks for new mail to INBOX_ADDRESS. The sender's address picks the digest (see send.digests): each
+looks for new mail to INBOX_ADDRESS from a known sender (other mail is never opened). The sender's address picks the digest (see send.digests): each
 email from a known sender becomes one or more articles in that digest's issue; the issue is rebuilt
 and emailed to the Kindle; a reply in the same thread says how it went; and the email gets a Gmail
 label (Kindle/Sent, Kindle/Failed or Kindle/Ignored) so it is handled only once.
@@ -34,6 +34,7 @@ LABELS = {"sent": "Kindle/Sent", "failed": "Kindle/Failed", "ignored": "Kindle/I
 ARTICLE_EXT = {".pdf", ".html", ".htm", ".md", ".markdown", ".txt"}
 URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]]+")
 POLL_SECONDS = 30
+HEARTBEAT_SECONDS = 3600  # log "still watching" this often, so a stalled watcher shows in the log
 SHORT_BODY_WORDS = 60  # a body this short is "here's a link"; longer ones are the content itself
 FORWARD_RE = re.compile(r"-{5,}\s*Forwarded message\s*-{5,}(.*?)(?:\n\s*\n|$)", re.S | re.I)
 log = logging.getLogger("kindle.inbox")
@@ -250,17 +251,27 @@ def connect(cfg: dict):
     imap.login(cfg["SMTP_USER"], cfg["SMTP_PASSWORD"].replace(" ", ""))
     for label in LABELS.values():
         imap.create(f'"{label}"')  # answers NO when it already exists; that's fine
-    folder = all_mail_folder(imap)
-    typ, _ = imap.select(folder)
-    if typ != "OK":
-        raise imaplib.IMAP4.error(f"couldn't open {folder}")
+    imap.kindle_folder = all_mail_folder(imap)
+    refresh(imap)
     return imap
+
+
+def refresh(imap) -> None:
+    """Re-open All Mail. A long-lived connection doesn't reliably see new mail otherwise."""
+    typ, _ = imap.select(imap.kindle_folder)
+    if typ != "OK":
+        raise imaplib.IMAP4.error(f"couldn't open {imap.kindle_folder}")
 
 
 def check(imap, cfg: dict, all_digests: list[dict] | None = None) -> int:
     """Handle every new email to the inbox address; return how many were handled."""
+    refresh(imap)
+    # Only mail from known senders is ever opened, so the rest of the mailbox is left alone.
     # -in:drafts: Gmail saves drafts while you type, and they are addressed to the inbox too.
-    query = f"to:{cfg['INBOX_ADDRESS'].lower()} -in:drafts newer_than:14d"
+    known = sorted({a for d in (all_digests or main_only(cfg)) for a in mail.senders(d)})
+    if not known:
+        return 0
+    query = f"to:{cfg['INBOX_ADDRESS'].lower()} from:({' OR '.join(known)}) -in:drafts newer_than:14d"
     typ, data = imap.uid("SEARCH", "X-GM-RAW", f'"{query}"')
     if typ != "OK":
         raise imaplib.IMAP4.error(f"search failed: {data}")
@@ -377,11 +388,16 @@ def watch(cfg: dict, once: bool = False) -> int:
             imap = connect(settings[0])
             connected_as = account(settings[0])
             delay = POLL_SECONDS
+            checks, last_beat = 0, time.monotonic()
             try:
                 while True:
                     check(imap, *settings)
+                    checks += 1
                     if once:
                         return 0
+                    if time.monotonic() - last_beat >= HEARTBEAT_SECONDS:
+                        log.info(f"Still watching ({checks} checks so far on this connection).")
+                        last_beat = time.monotonic()
                     time.sleep(POLL_SECONDS)
                     fresh = load_settings(settings)
                     if fresh != settings:
