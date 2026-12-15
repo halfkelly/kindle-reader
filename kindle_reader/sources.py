@@ -83,9 +83,14 @@ def http_get(url: str, *, uas=(UA, BOT_UA), timeout: int = 40, stream: bool = Fa
     return r
 
 
-def fetch(url: str, timeout: int = 40) -> requests.Response:
+def fetch(url: str, timeout=(15, 75)) -> requests.Response:
+    """Download a page. Some sites take a minute to answer, so wait (connect, read) seconds and retry once."""
     try:
-        r = http_get(url, timeout=timeout)
+        try:
+            r = http_get(url, timeout=timeout)
+        except (requests.Timeout, requests.ConnectionError):
+            time.sleep(3)
+            r = http_get(url, timeout=timeout)
     except requests.Timeout as e:
         raise SourceError(f"{urlparse(url).netloc} took too long to respond. Try again later.") from e
     except requests.ConnectionError as e:
