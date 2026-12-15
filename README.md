@@ -74,8 +74,13 @@ the Kindle. A reply in the same thread says what was added, or why something fai
   attachment is sent as its own book.
 
 This runs on your own computer: `./kindle --watch` checks the mailbox over IMAP every 30
-seconds, so it only works while that computer is on. Email sent meanwhile waits and is handled
-later (within 14 days). Each handled email gets a Gmail label: `Kindle/Sent`, `Kindle/Failed`
+seconds, so it only works while that computer is on.
+
+**If the computer or the watcher is down,** nothing is lost: email waits in the mailbox and is
+handled when the watcher starts again (anything from the last 90 days). Each email goes into the
+issue for the **month it was sent in**, so a link sent on 31 December lands in December's issue
+even if it's processed on 2 January. Several emails that piled up are added together, and each
+affected issue is sent to the Kindle once, while every email still gets its own reply. Each handled email gets a Gmail label: `Kindle/Sent`, `Kindle/Failed`
 or `Kindle/Ignored`. The log is `library/watch.log`.
 
 Settings:
@@ -88,11 +93,12 @@ Settings:
 **Starting it automatically on Windows (WSL):** put a shortcut in your Startup folder that runs
 
 ```
-C:\Windows\System32\conhost.exe --headless wsl.exe -d <your distro> --exec /path/to/kindle-reader/kindle --watch
+C:\Windows\System32\conhost.exe --headless wsl.exe -d <your distro> --exec /path/to/kindle-reader/kindle-watcher
 ```
 
-It starts at sign-in with no window. Turn it off under Task Manager → Startup apps. Only one
-watcher runs at a time.
+It starts at sign-in with no window. `kindle-watcher` restarts the watcher a minute after it
+stops for any reason. Turn it off under Task Manager → Startup apps. Only one watcher runs at a
+time.
 
 ## Several people, one inbox
 

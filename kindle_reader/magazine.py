@@ -44,8 +44,9 @@ class AddResult:
     epub: Path | None = None
     title: str = ""
     stats: dict = field(default_factory=dict)
-    added: list[dict] = field(default_factory=list)  # meta.json of each new article
+    added: list[dict] = field(default_factory=list)  # meta.json of each new article (+ "input": its index in sources)
     failed: list[tuple[str, str]] = field(default_factory=list)  # (source, reason)
+    failed_inputs: list[int] = field(default_factory=list)  # index in sources of each failure
 
 
 @contextmanager
@@ -90,16 +91,26 @@ def next_number(folder: Path) -> int:
 
 
 def add(
-    sources: list[str | Draft], name: str, title: str = "", author: str = "", log=print, slug: str = ""
+    sources: list[str | Draft],
+    name: str,
+    title: str = "",
+    author: str = "",
+    log=print,
+    slug: str = "",
+    month: str = "",
 ) -> AddResult:
-    """Append each source (URL, file path or ready Draft) as an article and rebuild the issue."""
+    """Append each source (URL, file path or ready Draft) as an article and rebuild the issue.
+
+    month (YYYY-MM) picks the issue; by default this month's. Mail that waited while the watcher was
+    down passes the month it was sent in, so it lands in that month's issue.
+    """
     with library_lock():
-        folder = issue_folder(name, slug=slug)
+        folder = issue_folder(name, month, slug)
         result = AddResult(folder)
         new: list[int] = []
         tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=LIBRARY))
         try:
-            for src in sources:
+            for index, src in enumerate(sources):
                 label = src if isinstance(src, str) else (src.source or src.title)
                 number = 0
                 try:
@@ -116,11 +127,12 @@ def add(
                     (item / "part.html").write_text(inner_xhtml(body), encoding="utf-8")
                     meta.update(number=number, added=dt.datetime.now().isoformat(timespec="seconds"))
                     (item / "meta.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
-                    result.added.append(meta)
+                    result.added.append({**meta, "input": index})
                     new.append(number)
                 except Exception as e:  # one bad source must not stop the others (the watcher runs unattended)
                     reason = str(e) if isinstance(e, SourceError) else f"Unexpected error: {type(e).__name__}: {e}"
                     result.failed.append((label, reason))
+                    result.failed_inputs.append(index)
                     if number:
                         for leftover in (folder / "images").glob(f"a{number:03d}-*"):
                             leftover.unlink()

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Keeps the inbox watcher running: if it ever stops (a crash, an update), it starts again a
+# minute later. This is what the Windows Startup shortcut runs. Only one watcher can run at a
+# time (it holds a lock), so a second copy of this script just keeps waiting.
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+while true; do
+    "$DIR/kindle" --watch
+    sleep 60
+done

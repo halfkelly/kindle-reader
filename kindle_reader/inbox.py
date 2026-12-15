@@ -9,6 +9,7 @@ label (Kindle/Sent, Kindle/Failed or Kindle/Ignored) so it is handled only once.
 
 from __future__ import annotations
 
+import datetime as dt
 import email
 import email.policy
 import fcntl
@@ -21,7 +22,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 
 import lxml.html
@@ -34,6 +35,7 @@ LABELS = {"sent": "Kindle/Sent", "failed": "Kindle/Failed", "ignored": "Kindle/I
 ARTICLE_EXT = {".pdf", ".html", ".htm", ".md", ".markdown", ".txt"}
 URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]]+")
 POLL_SECONDS = 30
+LOOKBACK_DAYS = 90  # mail that waited this long (e.g. while the PC was off) is still picked up
 HEARTBEAT_SECONDS = 3600  # log "still watching" this often, so a stalled watcher shows in the log
 SHORT_BODY_WORDS = 60  # a body this short is "here's a link"; longer ones are the content itself
 FORWARD_RE = re.compile(r"-{5,}\s*Forwarded message\s*-{5,}(.*?)(?:\n\s*\n|$)", re.S | re.I)
@@ -54,6 +56,8 @@ class Request:
     links: list[str] = field(default_factory=list)
     body: Draft | None = None  # the email itself as an article (e.g. a forwarded newsletter)
     digest: dict | None = None  # the digest the sender belongs to: whose magazine this goes into
+    sent: dt.datetime | None = None  # when it was sent (sender's clock): picks the month's issue
+    uid: bytes = b""
 
 
 # ---------------------------------------------------------------- reading an email
@@ -150,6 +154,10 @@ def parse_email(raw: bytes, cfg: dict, all_digests: list[dict] | None = None) ->
         str(msg.get("Message-ID", "")).strip(),
         " ".join(str(msg.get("References", "")).split()),
     )
+    try:
+        req.sent = parsedate_to_datetime(str(msg["Date"])) if msg.get("Date") else None
+    except (TypeError, ValueError):
+        req.sent = None
     req.digest, req.ignore_reason = trust_problem(msg, sender, cfg, all_digests)
     if req.ignore_reason:
         return req
@@ -181,54 +189,87 @@ def safe_name(name: str) -> str:
     return re.sub(r"[^\w.\- ]", "_", Path(name).name)[:100] or "attachment"
 
 
+def month_of(req: Request) -> str:
+    """The month the email was sent in (on the sender's clock), e.g. "2026-12"; "" if unknown."""
+    return req.sent.strftime("%Y-%m") if req.sent else ""
+
+
 def process(req: Request, cfg: dict, workdir: Path) -> tuple[str, str]:
-    """Add what the email asks for, send the issue, and return (label key, reply text)."""
+    """One email: add what it asks for, send the issue, and return (label key, reply text)."""
     if req.ignore_reason:
         return "ignored", ""
-    cfg = req.digest or cfg  # this sender's digest: its magazine, its Kindle
-    name = mail.magazine_name(cfg)
-    done, problems = [], []
-    for fname, data in req.epubs:
-        path = workdir / safe_name(fname)
-        path.write_bytes(data)
-        try:
-            mail.send(path, Path(fname).stem, cfg)
-            done.append(f'✓ Sent "{fname}" to your Kindle as its own book (EPUBs can\'t be merged into the issue).')
-        except mail.SendError as e:
-            problems.append(f"✗ {fname}: {e}")
+    return process_batch([req], cfg, workdir)[0]
+
+
+NOTHING_FOUND = (
+    "✗ I couldn't find a link or a file in your email.\n\n"
+    "Put a link in the message, or attach a PDF, a saved web page (.html), or a .md or .txt file."
+)
+
+
+def process_batch(reqs: list[Request], cfg: dict, workdir: Path) -> list[tuple[str, str]]:
+    """Emails for the same digest and month (e.g. several that waited while the PC was off).
+
+    Everything is added in one go and the issue is emailed to the Kindle once, however many
+    emails there were. Returns (label key, reply text) for each email, in order.
+    """
+    d = reqs[0].digest or cfg  # this sender's digest: its magazine, its Kindle
+    done: list[list[str]] = [[] for _ in reqs]
+    problems: list[list[str]] = [[] for _ in reqs]
     sources: list[str | Draft] = []
-    shown: dict[str, str] = {}  # temp path -> the file name the sender knows
-    for fname, data in req.files:
-        path = workdir / safe_name(fname)
-        path.write_bytes(data)
-        sources.append(str(path))
-        shown[str(path)] = fname
-    sources += req.links
-    if req.body is not None:
-        sources.append(req.body)
-    if not sources and not req.epubs:
-        return "failed", (
-            "✗ I couldn't find a link or a file in your email.\n\n"
-            "Put a link in the message, or attach a PDF, a saved web page (.html), or a .md or .txt file."
-        )
+    owner: list[int] = []  # for each source, which email it came from
+    shown: dict[int, str] = {}  # source index -> the name the sender knows (attachments)
+    for i, req in enumerate(reqs):
+        for fname, data in req.epubs:
+            path = workdir / f"{i}-{safe_name(fname)}"
+            path.write_bytes(data)
+            try:
+                mail.send(path, Path(fname).stem, d)
+                done[i].append(f'✓ Sent "{fname}" to your Kindle as its own book (EPUBs can\'t be merged into the issue).')
+            except mail.SendError as e:
+                problems[i].append(f"✗ {fname}: {e}")
+        for fname, data in req.files:
+            path = workdir / f"{i}-{safe_name(fname)}"
+            path.write_bytes(data)
+            shown[len(sources)] = fname
+            sources.append(str(path))
+            owner.append(i)
+        for link in req.links:
+            sources.append(link)
+            owner.append(i)
+        if req.body is not None:
+            sources.append(req.body)
+            owner.append(i)
+        if not req.files and not req.links and req.body is None and not req.epubs:
+            problems[i].append(NOTHING_FOUND)
     if sources:
-        result = magazine.add(sources, name, log=log.info, slug=cfg.get("LIBRARY_SLUG", ""))
+        result = magazine.add(
+            sources, mail.magazine_name(d), log=log.info, slug=d.get("LIBRARY_SLUG", ""), month=month_of(reqs[0])
+        )
+        got_article = set()
         for meta in result.added:
-            done.append(f'✓ Added "{meta["title"]}" (article {meta["number"]}, {meta["words"]:,} words)')
-        for src, reason in result.failed:
-            problems.append(f"✗ {shown.get(src, src)}: {reason}")
+            i = owner[meta["input"]]
+            got_article.add(i)
+            done[i].append(f'✓ Added "{meta["title"]}" (article {meta["number"]}, {meta["words"]:,} words)')
+        for (src, reason), index in zip(result.failed, result.failed_inputs):
+            problems[owner[index]].append(f"✗ {shown.get(index, src)}: {reason}")
         if result.added:
             try:
-                mail.send(result.epub, result.title, cfg)
+                mail.send(result.epub, result.title, d)
                 magazine.mark_sent(result.epub, result.stats["version"])
-                done.append(
+                note = (
                     f"\n{result.title} ({plural(result.stats['articles'], 'article')}) is on its way to your Kindle. "
                     "It opens at the newest article."
                 )
+                for i in got_article:
+                    done[i].append(note)
             except mail.SendError as e:
-                problems.append(f"✗ The issue was updated but couldn't be emailed to the Kindle: {e}")
-    label = "sent" if done else "failed"
-    return label, "\n".join(done + ([""] if done and problems else []) + problems)
+                for i in got_article:
+                    problems[i].append(f"✗ The issue was updated but couldn't be emailed to the Kindle: {e}")
+    return [
+        ("sent" if done[i] else "failed", "\n".join(done[i] + ([""] if done[i] and problems[i] else []) + problems[i]))
+        for i in range(len(reqs))
+    ]
 
 
 # ---------------------------------------------------------------- the mailbox
@@ -264,29 +305,58 @@ def refresh(imap) -> None:
 
 
 def check(imap, cfg: dict, all_digests: list[dict] | None = None) -> int:
-    """Handle every new email to the inbox address; return how many were handled."""
+    """Handle every new email to the inbox address; return how many were handled.
+
+    Mail that piled up (e.g. while the PC was off) is gathered first, then handled per digest and
+    month, so each issue is rebuilt and sent once, and each email still gets its own reply.
+    """
     refresh(imap)
     # Only mail from known senders is ever opened, so the rest of the mailbox is left alone.
     # -in:drafts: Gmail saves drafts while you type, and they are addressed to the inbox too.
     known = sorted({a for d in (all_digests or main_only(cfg)) for a in mail.senders(d)})
     if not known:
         return 0
-    query = f"to:{cfg['INBOX_ADDRESS'].lower()} from:({' OR '.join(known)}) -in:drafts newer_than:14d"
+    query = f"to:{cfg['INBOX_ADDRESS'].lower()} from:({' OR '.join(known)}) -in:drafts newer_than:{LOOKBACK_DAYS}d"
     typ, data = imap.uid("SEARCH", "X-GM-RAW", f'"{query}"')
     if typ != "OK":
         raise imaplib.IMAP4.error(f"search failed: {data}")
+    batches: dict[tuple, list[Request]] = {}
     handled = 0
-    for uid in (data[0] or b"").split():
+    for uid in (data[0] or b"").split():  # oldest first
         typ, got = imap.uid("FETCH", uid, "(X-GM-LABELS)")
         blob = b" ".join(x if isinstance(x, bytes) else b" ".join(x) for x in got or [] if x)
         if any(label.encode() in blob for label in LABELS.values()) or b"\\Draft" in blob:
             continue  # already handled, or still a draft being written
-        handle(imap, uid, cfg, all_digests)
         handled += 1
+        req = read(imap, uid, cfg, all_digests)
+        if req.ignore_reason:
+            log.info(f"  ignored: {req.ignore_reason}")
+            finish(imap, req, "ignored")
+            continue
+        batches.setdefault((req.digest["DIGEST"] if req.digest else "", month_of(req)), []).append(req)
+    for group in batches.values():
+        with tempfile.TemporaryDirectory(prefix=".mail-", dir=magazine.LIBRARY) as tmp:
+            try:
+                results = process_batch(group, cfg, Path(tmp))
+            except Exception as e:
+                log.exception("Processing failed")
+                results = [("failed", f"✗ Something went wrong while making the book: {e}")] * len(group)
+        for req, (label, text) in zip(group, results):
+            log.info(f"  For {req.sender} ({req.subject!r}):")
+            for line in text.splitlines():
+                if line.strip():
+                    log.info(f"    {line.strip()}")
+            try:
+                mail.reply(
+                    req.sender, req.subject or "Your Kindle request", text, req.digest or cfg, req.message_id, req.references
+                )
+            except mail.SendError as e:
+                log.warning(f"  couldn't send the reply: {e}")
+            finish(imap, req, label)
     return handled
 
 
-def handle(imap, uid: bytes, cfg: dict, all_digests: list[dict] | None = None) -> None:
+def read(imap, uid: bytes, cfg: dict, all_digests: list[dict] | None) -> Request:
     typ, got = imap.uid("FETCH", uid, "(BODY.PEEK[])")
     raw = next(part[1] for part in got if isinstance(part, tuple))
     try:
@@ -294,29 +364,16 @@ def handle(imap, uid: bytes, cfg: dict, all_digests: list[dict] | None = None) -
     except Exception as e:  # a malformed email must not stop the watcher
         log.exception("Couldn't read an email")
         req = Request("", "", ignore_reason=f"unreadable: {e}")
+    req.uid = uid
     whose = f" → {mail.magazine_name(req.digest)}" if req.digest else ""
-    log.info(f"Email from {req.sender or '?'}: {req.subject!r}{whose}")
-    if req.ignore_reason:
-        log.info(f"  ignored: {req.ignore_reason}")
-        label, text = "ignored", ""
-    else:
-        with tempfile.TemporaryDirectory(prefix=".mail-", dir=magazine.LIBRARY) as tmp:
-            try:
-                label, text = process(req, cfg, Path(tmp))
-            except Exception as e:
-                log.exception("Processing failed")
-                label, text = "failed", f"✗ Something went wrong while making the book: {e}"
-        for line in text.splitlines():
-            if line.strip():
-                log.info(f"  {line.strip()}")
-        try:
-            mail.reply(
-                req.sender, req.subject or "Your Kindle request", text, req.digest or cfg, req.message_id, req.references
-            )
-        except mail.SendError as e:
-            log.warning(f"  couldn't send the reply: {e}")
-    imap.uid("STORE", uid, "+X-GM-LABELS", f'("{LABELS[label]}")')
-    imap.uid("STORE", uid, "+FLAGS", "(\\Seen)")
+    when = f", sent {req.sent:%d %b %H:%M}" if req.sent else ""
+    log.info(f"Email from {req.sender or '?'}: {req.subject!r}{when}{whose}")
+    return req
+
+
+def finish(imap, req: Request, label: str) -> None:
+    imap.uid("STORE", req.uid, "+X-GM-LABELS", f'("{LABELS[label]}")')
+    imap.uid("STORE", req.uid, "+FLAGS", "(\\Seen)")
     log.info(f"  labelled {LABELS[label]}")
 
 

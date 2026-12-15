@@ -19,9 +19,12 @@ The user reads things on their Kindle through this tool. Usage and design are in
 - Digests (one per person, all alike) share one inbox; the sender's address picks the digest. Each is
   `~/.config/kindle-reader/digests/<id>.env`; `config.env` holds only the shared mailbox, inbox and
   Kindle. Issues live in `library/<magazine-slug>/`.
-- Email-in: `./kindle --watch` runs in the background, started at Windows sign-in by a shortcut
-  in the user's Startup folder ("Kindle inbox"). Log: `library/watch.log`. Check it's running
-  with `pgrep -af "kindle_reader --watch"`.
+- Email-in: `./kindle --watch` runs in the background under `kindle-watcher` (restarts it a minute after
+  it stops), started at Windows sign-in by a shortcut in the user's Startup folder ("Kindle inbox").
+  Log: `library/watch.log`. Check: `pgrep -af "kindle_reader --watch"`. To load new code, kill only the
+  python watcher process; the wrapper starts a fresh one within a minute.
+- Pending mail (watcher/PC was down) is handled on restart: up to 90 days back, each email into the
+  issue for the month it was sent, batched so each issue is sent once.
 - X/Twitter threads can't be fetched as a whole. Get the tweets (fxtwitter API, or a
   screenshot from the user), write them up as markdown in `writing/`, then send that.
 - Email settings: `~/.config/kindle-reader/config.env`. Never print or log SMTP_PASSWORD.
