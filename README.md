@@ -5,8 +5,9 @@ of contents, a cover and images sized for e-ink, then emails them to a Kindle wi
 Send to Kindle service.
 
 By default everything goes into a **monthly magazine**: each item becomes an article in this
-month's issue ("Reading Digest — December 2026"), and the updated issue is resent. You can add
-items from any device by **emailing** a link or file to an inbox address.
+month's issue (e.g. "Sam's Digest — December 2026"), and the updated issue is resent. You can add
+items from any device by **emailing** a link or file to an inbox address. Several people can share
+one inbox and one Kindle, each with their own magazine.
 
 ## Install
 
@@ -16,7 +17,8 @@ Needs Python 3.10 or newer.
 git clone https://github.com/halfkelly/kindle-reader.git
 cd kindle-reader
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-./kindle --setup    # email settings, once (see below)
+./kindle --setup                # the shared mailbox and Kindle, once (see below)
+./kindle --setup --digest sam   # a digest (monthly magazine) for each person
 ```
 
 ## Use
@@ -49,11 +51,12 @@ Each issue lives in `library/<magazine>/<YYYY-MM>/`:
 The cover shows the month and the newest titles. The book opens at the newest article, so a
 resent issue starts where the new reading is. If an issue grows past about 18 MB, its images
 are made smaller. If it would still be too big to email (about 23 MB), new articles continue
-in a "Part 2" of the month. The magazine's name comes from `MAGAZINE_NAME` in the config.
+in a "Part 2" of the month. The magazine's name comes from `MAGAZINE_NAME` in its digest file.
 
 Resending an issue doesn't edit the copy already on the Kindle: Amazon keeps every emailed
 copy as a separate document. So each edition's title carries a version and the date, such as
-"Reading Digest — December 2026 (v3 · 13 Dec)" (also shown on the cover), and older copies
+"Sam's Digest — December 2026 (v3 · 13 Dec)" (also shown on the cover, and used as the file
+name, since Amazon may name the document after the file), and older copies
 are easy to spot and delete. The version only goes up when an edition is actually sent; the
 last one sent is recorded in the issue's `sent.json`.
 
@@ -75,11 +78,11 @@ seconds, so it only works while that computer is on. Email sent meanwhile waits 
 later (within 14 days). Each handled email gets a Gmail label: `Kindle/Sent`, `Kindle/Failed`
 or `Kindle/Ignored`. The log is `library/watch.log`.
 
-Settings (`./kindle --setup` asks for them):
+Settings:
 
-- `INBOX_ADDRESS`: where to send things. It must arrive in the `SMTP_USER` mailbox; on Gmail,
+- `INBOX_ADDRESS` (asked by `./kindle --setup`): where everyone sends things. It must arrive in the `SMTP_USER` mailbox; on Gmail,
   use a plus address such as `you+kindle@gmail.com`.
-- `ALLOWED_SENDERS`: comma-separated addresses you send from. Mail from anyone else, or mail
+- `ALLOWED_SENDERS` (in each digest file): the addresses that person sends from. Mail from anyone else, or mail
   that fails the mail server's sender authentication (DMARC/DKIM), is ignored without a reply.
 
 **Starting it automatically on Windows (WSL):** put a shortcut in your Startup folder that runs
@@ -90,6 +93,33 @@ C:\Windows\System32\conhost.exe --headless wsl.exe -d <your distro> --exec /path
 
 It starts at sign-in with no window. Turn it off under Task Manager → Startup apps. Only one
 watcher runs at a time.
+
+## Several people, one inbox
+
+Each person has a digest: their own monthly magazine. Everyone emails the same `INBOX_ADDRESS`;
+**the sender's address decides which magazine it goes into**, and the reply goes back to whoever
+sent it. All digests are set up the same way: one small file per person,
+`~/.config/kindle-reader/digests/<id>.env`, with their addresses and their magazine's name.
+`config.env` holds only what everyone shares: the mailbox, the inbox address and the Kindle.
+
+```sh
+./kindle --setup --digest sam         # asks: Sam's addresses, the magazine name, which Kindle
+./kindle --check                      # lists every digest and who sends to it
+./kindle --digest sam <link>          # add something to Sam's digest yourself
+./kindle --issue --digest sam         # rebuild and resend Sam's current issue
+```
+
+With several digests, commands that add or rebuild ask you to say whose (`--digest`); with
+one, it's used automatically.
+
+An address can belong to only one digest, and magazine names must differ (they share the Kindle
+library). Issues live in `library/<magazine>/`. A digest goes to the main Kindle unless its file
+sets `KINDLE_EMAIL` (that Amazon account must then approve `SMTP_USER`). The watcher picks up new
+or changed digest files without a restart.
+
+**Use a mailbox that's only for this.** A Gmail app password gives full access to its whole
+mailbox, and Gmail can't limit it to some emails. So make `SMTP_USER` a Gmail account created just
+for Kindle requests, not anyone's personal mailbox. People keep sending from their own addresses.
 
 ## How it works
 
@@ -117,8 +147,9 @@ permissions 600), and tests the login.
 
 - `KINDLE_EMAIL`: from Amazon > Manage Your Content and Devices > Preferences > Personal
   Document Settings.
-- `SMTP_USER`: the address that sends (Gmail, Yahoo, iCloud, or your own domain). Add it to
-  the **Approved Personal Document E-mail List** on that same Amazon page.
+- `SMTP_USER`: the mailbox that receives requests and sends the books: ideally a Gmail account
+  used only for this (see above). Add it to the **Approved Personal Document E-mail List** on
+  that same Amazon page.
 - `SMTP_PASSWORD`: an app password from that provider (for Gmail,
   https://myaccount.google.com/apppasswords, which needs 2-Step Verification), not your normal
   password. The inbox watcher uses it for IMAP too.

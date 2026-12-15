@@ -62,12 +62,15 @@ def part_number(folder: Path) -> int:
     return int(m.group(1)) if m else 1
 
 
-def issue_folder(name: str, month: str = "") -> Path:
-    """The folder of a month's issue (its latest part). month is YYYY-MM; default: this month."""
+def issue_folder(name: str, month: str = "", slug: str = "") -> Path:
+    """The folder of a month's issue (its latest part). month is YYYY-MM; default: this month.
+
+    slug is the magazine's folder under library/ (default: from its name).
+    """
     month = month or dt.date.today().strftime("%Y-%m")
     if not re.fullmatch(r"\d{4}-\d{2}", month):
         raise SourceError(f"Issue months look like 2026-12, not {month!r}.")
-    base = LIBRARY / slugify(name)
+    base = LIBRARY / (slug or slugify(name))
     parts = sorted(base.glob(f"{month}-part*"), key=part_number)
     return parts[-1] if parts else base / month
 
@@ -86,10 +89,12 @@ def next_number(folder: Path) -> int:
     return max(used, default=0) + 1
 
 
-def add(sources: list[str | Draft], name: str, title: str = "", author: str = "", log=print) -> AddResult:
+def add(
+    sources: list[str | Draft], name: str, title: str = "", author: str = "", log=print, slug: str = ""
+) -> AddResult:
     """Append each source (URL, file path or ready Draft) as an article and rebuild the issue."""
     with library_lock():
-        folder = issue_folder(name)
+        folder = issue_folder(name, slug=slug)
         result = AddResult(folder)
         new: list[int] = []
         tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=LIBRARY))
@@ -159,9 +164,9 @@ def mark_sent(epub: Path, version: int) -> None:
             (epub.parent / "sent.json").write_text(json.dumps(data), encoding="utf-8")
 
 
-def rebuild_issue(name: str, month: str = "") -> tuple[Path, str, dict]:
+def rebuild_issue(name: str, month: str = "", slug: str = "") -> tuple[Path, str, dict]:
     """Rebuild a month's issue (its latest part) from its article files, e.g. after hand edits."""
-    return rebuild_folder(issue_folder(name, month), name)
+    return rebuild_folder(issue_folder(name, month, slug), name)
 
 
 def rebuild_folder(folder: Path, name: str) -> tuple[Path, str, dict]:
@@ -190,7 +195,7 @@ def _rebuild(folder: Path, name: str, allow_shrink: bool = True) -> tuple[Path, 
         "title": f"{name} — {label} ({edition})",
         "author": name,
         "lang": metas[-1].get("lang") or "en",
-        "key": f"{slugify(name)}-{folder.name}",
+        "key": f"{folder.parent.name}-{folder.name}",
         "subtitle": f"Version {version} · {n} article{'s' if n != 1 else ''} · updated {nice_date(today.isoformat())}",
     }
     write_book_html(folder / "book.html", meta, body)
@@ -198,7 +203,13 @@ def _rebuild(folder: Path, name: str, allow_shrink: bool = True) -> tuple[Path, 
     cover = make_magazine_cover(
         name, month_name + (f" · Part {part}" if part > 1 else ""), str(year), latest, n, edition
     )
-    epub = folder / f"{slugify(name)}-{folder.name}.epub"
+    # Amazon may name the document after the file, so the file name is the full title too
+    # (plain characters only: "Reading Digest - December 2026 (v4, 15 Dec).epub").
+    file_title = re.sub(r"[^\w ,()'.-]+", "", meta["title"].replace("—", "-").replace(" · ", ", ").replace("·", ","))
+    epub = folder / f"{' '.join(file_title.split())}.epub"
+    for old in folder.glob("*.epub"):
+        if old != epub:
+            old.unlink()
     stats = build(folder, meta, body, epub, start_at_last=True, cover=cover, title_page=True)
     stats["articles"] = n
     stats["version"] = version

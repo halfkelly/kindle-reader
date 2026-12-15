@@ -3,8 +3,9 @@
 The user reads things on their Kindle through this tool. Usage and design are in README.md.
 
 - "Put X on my Kindle" or "send this to my Kindle": run `./kindle <url-or-file>`. By default it
-  adds X as an article to this month's issue of the monthly magazine ("Reading Digest") and
-  resends the issue. Use `--book` only when the user asks for a separate book. Add `-n` to build
+  adds X as an article to this month's issue of a monthly magazine and resends the issue.
+  There is one digest per person, so pass `--digest <id>`: the user's own unless they say
+  otherwise (`./kindle --check` lists them). Use `--book` only when the user asks for a separate book. Add `-n` to build
   without sending.
 - Things Claude writes for the user to read go in `writing/<slug>.md`, with front matter
   (`title`, `author`, `date`). Use `#` for the title and `##` for sections. Then run
@@ -12,9 +13,12 @@ The user reads things on their Kindle through this tool. Usage and design are in
 - Check quality before sending anything unusual: `./kindle -n --preview 6 <source>`, then look at
   the preview PNGs next to the EPUB, and at `cover.jpg`.
 - Fixing a bad conversion:
-  - Magazine article: edit `library/reading-digest/<YYYY-MM>/items/NNN-*/part.html` and run
-    `./kindle --issue`.
+  - Magazine article: edit `library/<magazine-slug>/<YYYY-MM>/items/NNN-*/part.html` and run
+    `./kindle --issue` (add `--digest <id>` for another person's digest).
   - Standalone book: edit `library/<book>/book.html` and run `./kindle library/<book>`.
+- Digests (one per person, all alike) share one inbox; the sender's address picks the digest. Each is
+  `~/.config/kindle-reader/digests/<id>.env`; `config.env` holds only the shared mailbox, inbox and
+  Kindle. Issues live in `library/<magazine-slug>/`.
 - Email-in: `./kindle --watch` runs in the background, started at Windows sign-in by a shortcut
   in the user's Startup folder ("Kindle inbox"). Log: `library/watch.log`. Check it's running
   with `pgrep -af "kindle_reader --watch"`.

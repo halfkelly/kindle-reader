@@ -1,9 +1,10 @@
 """Email-in: links and files mailed to the inbox address are added to this month's issue.
 
 `./kindle --watch` keeps an IMAP connection to the sending account's mailbox and, every 30 seconds,
-looks for new mail to INBOX_ADDRESS. Each email from an allowed sender becomes one or more articles;
-the issue is rebuilt and emailed to the Kindle; a reply in the same thread says how it went; and the
-email gets a Gmail label (Kindle/Sent, Kindle/Failed or Kindle/Ignored) so it is handled only once.
+looks for new mail to INBOX_ADDRESS. The sender's address picks the digest (see send.digests): each
+email from a known sender becomes one or more articles in that digest's issue; the issue is rebuilt
+and emailed to the Kindle; a reply in the same thread says how it went; and the email gets a Gmail
+label (Kindle/Sent, Kindle/Failed or Kindle/Ignored) so it is handled only once.
 """
 
 from __future__ import annotations
@@ -51,29 +52,36 @@ class Request:
     epubs: list[tuple[str, bytes]] = field(default_factory=list)  # can't be merged: sent as their own books
     links: list[str] = field(default_factory=list)
     body: Draft | None = None  # the email itself as an article (e.g. a forwarded newsletter)
+    digest: dict | None = None  # the digest the sender belongs to: whose magazine this goes into
 
 
 # ---------------------------------------------------------------- reading an email
 
 
-def trust_problem(msg, sender: str, cfg: dict) -> str:
-    """Why this email can't be trusted, or "" if it can."""
-    allowed = {a.strip().lower() for a in (cfg.get("ALLOWED_SENDERS") or "").split(",") if a.strip()}
-    if sender not in allowed:
-        return f"sender {sender or '(none)'} is not in ALLOWED_SENDERS"
+def main_only(cfg: dict) -> list[dict]:
+    from .book import slugify
+
+    return [{**cfg, "DIGEST": "main", "LIBRARY_SLUG": slugify(mail.magazine_name(cfg))}]
+
+
+def trust_problem(msg, sender: str, cfg: dict, all_digests: list[dict] | None = None) -> tuple[dict | None, str]:
+    """(the sender's digest, "") if the email can be trusted, else (None, why not)."""
+    digest = mail.digest_for(sender, all_digests or main_only(cfg))
+    if digest is None:
+        return None, f"sender {sender or '(none)'} isn't in any digest's ALLOWED_SENDERS"
     results = [str(h) for h in msg.get_all("Authentication-Results") or []]
     if not results:
         # Mail from outside always gets the receiving server's verdict; mail an account sends to
         # itself doesn't. So no verdict is only fine for the mailbox's own address.
         own = (cfg.get("SMTP_USER") or "").lower()
-        return "" if sender == own else "no Authentication-Results on mail from another account"
+        return (digest, "") if sender == own else (None, "no Authentication-Results on mail from another account")
     top = " ".join(results[0].split())  # the receiving server adds its verdict on top; lower ones could be forged
     domain = re.escape(sender.rsplit("@", 1)[1])
     if re.search(rf"\bdmarc=pass\b[^;]*header\.from={domain}\b", top, re.I) or re.search(
         rf"\bdkim=pass\b[^;]*header\.i=@{domain}\b", top, re.I
     ):
-        return ""
-    return f"sender authentication didn't pass ({top[:160]})"
+        return digest, ""
+    return None, f"sender authentication didn't pass ({top[:160]})"
 
 
 def clean_url(url: str) -> str:
@@ -131,7 +139,7 @@ def email_as_draft(msg, subject: str) -> Draft:
     return draft
 
 
-def parse_email(raw: bytes, cfg: dict) -> Request:
+def parse_email(raw: bytes, cfg: dict, all_digests: list[dict] | None = None) -> Request:
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     sender = parseaddr(str(msg.get("From", "")))[1].lower()
     subject = " ".join(str(msg.get("Subject", "")).split())
@@ -141,7 +149,7 @@ def parse_email(raw: bytes, cfg: dict) -> Request:
         str(msg.get("Message-ID", "")).strip(),
         " ".join(str(msg.get("References", "")).split()),
     )
-    req.ignore_reason = trust_problem(msg, sender, cfg)
+    req.digest, req.ignore_reason = trust_problem(msg, sender, cfg, all_digests)
     if req.ignore_reason:
         return req
     for part in msg.iter_attachments():
@@ -176,6 +184,8 @@ def process(req: Request, cfg: dict, workdir: Path) -> tuple[str, str]:
     """Add what the email asks for, send the issue, and return (label key, reply text)."""
     if req.ignore_reason:
         return "ignored", ""
+    cfg = req.digest or cfg  # this sender's digest: its magazine, its Kindle
+    name = mail.magazine_name(cfg)
     done, problems = [], []
     for fname, data in req.epubs:
         path = workdir / safe_name(fname)
@@ -201,7 +211,7 @@ def process(req: Request, cfg: dict, workdir: Path) -> tuple[str, str]:
             "Put a link in the message, or attach a PDF, a saved web page (.html), or a .md or .txt file."
         )
     if sources:
-        result = magazine.add(sources, mail.magazine_name(cfg), log=log.info)
+        result = magazine.add(sources, name, log=log.info, slug=cfg.get("LIBRARY_SLUG", ""))
         for meta in result.added:
             done.append(f'✓ Added "{meta["title"]}" (article {meta["number"]}, {meta["words"]:,} words)')
         for src, reason in result.failed:
@@ -247,7 +257,7 @@ def connect(cfg: dict):
     return imap
 
 
-def check(imap, cfg: dict) -> int:
+def check(imap, cfg: dict, all_digests: list[dict] | None = None) -> int:
     """Handle every new email to the inbox address; return how many were handled."""
     # -in:drafts: Gmail saves drafts while you type, and they are addressed to the inbox too.
     query = f"to:{cfg['INBOX_ADDRESS'].lower()} -in:drafts newer_than:14d"
@@ -260,20 +270,21 @@ def check(imap, cfg: dict) -> int:
         blob = b" ".join(x if isinstance(x, bytes) else b" ".join(x) for x in got or [] if x)
         if any(label.encode() in blob for label in LABELS.values()) or b"\\Draft" in blob:
             continue  # already handled, or still a draft being written
-        handle(imap, uid, cfg)
+        handle(imap, uid, cfg, all_digests)
         handled += 1
     return handled
 
 
-def handle(imap, uid: bytes, cfg: dict) -> None:
+def handle(imap, uid: bytes, cfg: dict, all_digests: list[dict] | None = None) -> None:
     typ, got = imap.uid("FETCH", uid, "(BODY.PEEK[])")
     raw = next(part[1] for part in got if isinstance(part, tuple))
     try:
-        req = parse_email(raw, cfg)
+        req = parse_email(raw, cfg, all_digests)
     except Exception as e:  # a malformed email must not stop the watcher
         log.exception("Couldn't read an email")
         req = Request("", "", ignore_reason=f"unreadable: {e}")
-    log.info(f"Email from {req.sender or '?'}: {req.subject!r}")
+    whose = f" → {mail.magazine_name(req.digest)}" if req.digest else ""
+    log.info(f"Email from {req.sender or '?'}: {req.subject!r}{whose}")
     if req.ignore_reason:
         log.info(f"  ignored: {req.ignore_reason}")
         label, text = "ignored", ""
@@ -288,7 +299,9 @@ def handle(imap, uid: bytes, cfg: dict) -> None:
             if line.strip():
                 log.info(f"  {line.strip()}")
         try:
-            mail.reply(req.sender, req.subject or "Your Kindle request", text, cfg, req.message_id, req.references)
+            mail.reply(
+                req.sender, req.subject or "Your Kindle request", text, req.digest or cfg, req.message_id, req.references
+            )
         except mail.SendError as e:
             log.warning(f"  couldn't send the reply: {e}")
     imap.uid("STORE", uid, "+X-GM-LABELS", f'("{LABELS[label]}")')
@@ -313,30 +326,70 @@ def setup_logging() -> None:
         log.addHandler(to_screen)
 
 
+def load_settings(last=None):
+    """(config, digests), read fresh so changes apply without a restart; on a bad digest file, keep `last`."""
+    cfg = mail.load_config()
+    try:
+        return cfg, mail.digests(cfg)
+    except mail.SendError as e:
+        log.warning(f"Digest settings problem: {e}. Keeping the previous digests.")
+        return (cfg, last[1]) if last else (cfg, main_only(cfg))
+
+
+def account(cfg: dict) -> tuple:
+    """What the mailbox connection depends on; when it changes, reconnect."""
+    return (cfg.get("IMAP_HOST") or "imap.gmail.com", cfg.get("SMTP_USER"), cfg.get("SMTP_PASSWORD"))
+
+
+def describe(settings) -> None:
+    cfg, all_digests = settings
+    log.info(f"Watching for mail to {cfg.get('INBOX_ADDRESS')} in {cfg.get('SMTP_USER')} (every {POLL_SECONDS}s)")
+    for d in all_digests:
+        who = ", ".join(sorted(mail.senders(d))) or "nobody yet"
+        log.info(f"  {mail.magazine_name(d)}: mail from {who}")
+
+
 def watch(cfg: dict, once: bool = False) -> int:
     setup_logging()
-    gaps = [k for k in ("INBOX_ADDRESS", "ALLOWED_SENDERS", *mail.REQUIRED) if not cfg.get(k)]
-    if gaps:
-        print(f"✗ Email-in isn't set up: fill in {', '.join(gaps)} in {mail.CONFIG} (or run ./kindle --setup).")
-        return 1
     lock = open(magazine.LIBRARY / ".watch.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print("Another watcher is already running.")
         return 1
-    log.info(f"Watching for mail to {cfg['INBOX_ADDRESS']} (every {POLL_SECONDS}s)")
+    waiting = False
+    while True:  # an incomplete setup (e.g. mid-switch to a new mailbox) is waited out, not fatal
+        gaps = [k for k in ("INBOX_ADDRESS", *mail.REQUIRED) if not mail.load_config().get(k)]
+        if not gaps:
+            break
+        if once:
+            print(f"✗ Email-in isn't set up: fill in {', '.join(gaps)} in {mail.CONFIG} (or run ./kindle --setup).")
+            return 1
+        if not waiting:
+            log.info(f"Waiting for settings: {', '.join(gaps)} missing in {mail.CONFIG} (run ./kindle --setup).")
+            waiting = True
+        time.sleep(POLL_SECONDS)
+    settings = load_settings()
+    describe(settings)
     delay = POLL_SECONDS
     while True:
         try:
-            imap = connect(cfg)
+            imap = connect(settings[0])
+            connected_as = account(settings[0])
             delay = POLL_SECONDS
             try:
                 while True:
-                    check(imap, cfg)
+                    check(imap, *settings)
                     if once:
                         return 0
                     time.sleep(POLL_SECONDS)
+                    fresh = load_settings(settings)
+                    if fresh != settings:
+                        describe(fresh)
+                    settings = fresh
+                    if account(settings[0]) != connected_as:
+                        log.info("The mailbox account changed: reconnecting.")
+                        break
             finally:
                 try:
                     imap.logout()
@@ -351,3 +404,4 @@ def watch(cfg: dict, once: bool = False) -> int:
                 return 1
             time.sleep(delay)
             delay = min(delay * 2, 600)
+            settings = load_settings(settings)  # pick up fixed settings, e.g. a new password

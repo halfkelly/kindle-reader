@@ -95,6 +95,12 @@ def main(argv=None) -> int:
         metavar="YYYY-MM",
         help="rebuild this month's issue (or YYYY-MM's) from its article files and resend it",
     )
+    ap.add_argument(
+        "--digest",
+        default="",
+        metavar="NAME",
+        help="whose digest to add to, rebuild or set up (digests/NAME.env); needed when there are several",
+    )
     ap.add_argument("-n", "--no-send", action="store_true", help="build the EPUB but don't email it")
     ap.add_argument("--preview", type=int, metavar="N", default=0, help="also render the first N pages as PNGs")
     ap.add_argument("--watch", action="store_true", help="keep checking the inbox address for emailed links and files")
@@ -103,19 +109,30 @@ def main(argv=None) -> int:
     ap.add_argument("--setup", action="store_true", help="enter the email settings (asks; the password stays hidden)")
     args = ap.parse_args(argv)
 
-    cfg = mail.load_config()
-    name = mail.magazine_name(cfg)
+    base = mail.load_config()
     if args.setup:
-        return setup(cfg)
+        return setup_digest(base, args.digest) if args.digest else setup(base)
+
+    def chosen() -> dict:
+        """The digest this command is about: --digest, or the only one there is."""
+        return mail.pick_digest(base, args.digest) if args.digest else mail.default_digest(base)
+
+    cfg = base
     if args.check:
         if missing(cfg):
             return 1
         try:
             mail.check(cfg)
+            all_digests = mail.digests(base)
         except mail.SendError as e:
             print(f"✗ {e}")
             return 1
-        print(f"✓ Email settings work. Books will go from {cfg['SMTP_USER']} to {cfg['KINDLE_EMAIL']}.")
+        print(f"✓ Email settings work. {cfg['SMTP_USER']} receives at {cfg.get('INBOX_ADDRESS') or '(no inbox set)'}.")
+        if not all_digests:
+            print("  No digests yet. Create one: ./kindle --setup --digest <name>")
+        for d in all_digests:
+            who = ", ".join(sorted(mail.senders(d))) or "nobody yet"
+            print(f"  {mail.magazine_name(d)} (--digest {d['DIGEST']}): mail from {who} → {d['KINDLE_EMAIL']}")
         return 0
     if args.watch:
         from .inbox import watch
@@ -130,10 +147,16 @@ def main(argv=None) -> int:
     try:
         first = Path(args.sources[0]).expanduser() if args.sources else None
         if args.issue is not None:
-            epub, title, stats = magazine.rebuild_issue(name, "" if args.issue == "current" else args.issue)
+            cfg = chosen()
+            name, slug = mail.magazine_name(cfg), cfg["LIBRARY_SLUG"]
+            epub, title, stats = magazine.rebuild_issue(name, "" if args.issue == "current" else args.issue, slug)
             report_issue(epub, title, stats)
             version = stats["version"]
         elif len(args.sources) == 1 and first.is_dir() and (first / "items").is_dir():
+            owner = next((d for d in mail.digests(base) if d["LIBRARY_SLUG"] == first.resolve().parent.name), None)
+            if owner is None:
+                raise SourceError(f"No digest owns {first}; its folder name doesn't match any magazine.")
+            cfg, name = owner, mail.magazine_name(owner)
             epub, title, stats = magazine.rebuild_folder(first, name)
             report_issue(epub, title, stats)
             version = stats["version"]
@@ -144,7 +167,8 @@ def main(argv=None) -> int:
         elif args.book or (len(args.sources) == 1 and rebuild_target(args.sources[0])):
             epub, title = convert(args)
         else:
-            result = magazine.add(args.sources, name, args.title, args.author)
+            cfg = chosen()
+            result = magazine.add(args.sources, mail.magazine_name(cfg), args.title, args.author, slug=cfg["LIBRARY_SLUG"])
             for meta in result.added:
                 print(f"✓ Added \"{meta['title']}\" (article {meta['number']}, {meta['words']:,} words)")
             for src, reason in result.failed:
@@ -155,7 +179,7 @@ def main(argv=None) -> int:
             epub, title = result.epub, result.title
             report_issue(epub, title, result.stats)
             version = result.stats["version"]
-    except (SourceError, BuildError) as e:
+    except (SourceError, BuildError, mail.SendError) as e:
         print(f"✗ {e}")
         return 2
 
@@ -210,7 +234,7 @@ def setup(cfg: dict) -> int:
         lambda v: None if re.fullmatch(r"[^@\s]+@(free\.)?kindle\.com", v) else "That should look like name@kindle.com.",
     )
     sender = ask(
-        "Email address that sends the books",
+        "Mailbox that receives requests and sends the books (best: one used only for this)",
         "SMTP_USER",
         lambda v: None if re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", v, re.I) else "That isn't an email address.",
     )
@@ -238,21 +262,13 @@ def setup(cfg: dict) -> int:
     if not password:
         print("✗ No password entered; nothing saved.")
         return 1
-    print("\nEmail-in: links and files emailed to the inbox address are added to your monthly issue.")
+    print("\nEmail-in: links and files emailed to the inbox address go into the sender's digest.")
     cfg.setdefault("INBOX_ADDRESS", "")
     cfg["INBOX_ADDRESS"] = cfg["INBOX_ADDRESS"] or sender.replace("@", "+kindle@", 1)
     inbox = ask(
         "Inbox address (must reach the sending mailbox; +something works on Gmail)",
         "INBOX_ADDRESS",
         lambda v: None if re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", v, re.I) else "That isn't an email address.",
-    )
-    cfg["ALLOWED_SENDERS"] = cfg.get("ALLOWED_SENDERS") or sender
-    allowed = ask(
-        "Addresses allowed to send things in (comma-separated)",
-        "ALLOWED_SENDERS",
-        lambda v: None
-        if v and all(re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", a.strip(), re.I) for a in v.split(","))
-        else "Give one or more email addresses, separated by commas.",
     )
     mail.save_config(
         {
@@ -262,7 +278,6 @@ def setup(cfg: dict) -> int:
             "SMTP_HOST": host,
             "SMTP_PORT": str(port),
             "INBOX_ADDRESS": inbox,
-            "ALLOWED_SENDERS": ",".join(a.strip().lower() for a in allowed.split(",")),
         }
     )
     print(f"\nSaved to {mail.CONFIG} (only your account can read it). Testing the login…")
@@ -274,6 +289,69 @@ def setup(cfg: dict) -> int:
         return 1
     print(f"✓ Login works. Books will go from {sender} to {kindle}.")
     print(f"  Make sure {sender} is on Amazon's Approved Personal Document E-mail List.")
+    try:
+        found = mail.digests(cfg)
+    except mail.SendError as e:
+        print(f"✗ {e}")
+        return 1
+    for d in found:
+        who = ", ".join(sorted(mail.senders(d)))
+        print(f"  {mail.magazine_name(d)}: mail from {who} (edit: ./kindle --setup --digest {d['DIGEST']})")
+    if not found:
+        print("  Next, create a digest for each person: ./kindle --setup --digest <name>")
+    return 0
+
+
+def setup_digest(cfg: dict, ident: str) -> int:
+    """Create or edit digests/<ident>.env: who sends into this digest and what it's called."""
+    if not sys.stdin.isatty():
+        print(f"Run this in your own terminal: cd {ROOT} && ./kindle --setup --digest {ident}")
+        return 2
+    ident = slugify(ident, 30)
+    path = mail.DIGESTS_DIR / f"{ident}.env"
+    cur = mail.read_env(path) if path.exists() else {}
+    print(f"Digest '{ident}'. Everyone emails {cfg.get('INBOX_ADDRESS') or 'the inbox address'};")
+    print("mail from the addresses below goes into this digest. Press Enter to keep [brackets].\n")
+
+    def ask(prompt: str, default: str, check) -> str:
+        while True:
+            value = input(f"{prompt} [{default}]: ").strip() or default
+            problem = check(value)
+            if not problem:
+                return value
+            print(f"  {problem}")
+
+    is_email = r"[^@\s]+@[^@\s]+\.[a-z]{2,}"
+    senders = ask(
+        "Addresses they send from (comma-separated)",
+        cur.get("ALLOWED_SENDERS", ""),
+        lambda v: None
+        if v and all(re.fullmatch(is_email, a.strip(), re.I) for a in v.split(","))
+        else "Give one or more email addresses, separated by commas.",
+    )
+    title = ask("Magazine name", cur.get("MAGAZINE_NAME") or f"{ident.replace('-', ' ').title()}'s Digest", lambda v: None if v else "Required.")
+    kindle = ask(
+        f"Kindle address (Enter = the shared Kindle, {cfg.get('KINDLE_EMAIL') or 'from config.env'})",
+        cur.get("KINDLE_EMAIL", ""),
+        lambda v: None if not v or re.fullmatch(r"[^@\s]+@(free\.)?kindle\.com", v) else "That should look like name@kindle.com.",
+    )
+    mail.save_config(
+        {
+            "ALLOWED_SENDERS": ",".join(a.strip().lower() for a in senders.split(",")),
+            "MAGAZINE_NAME": title,
+            "KINDLE_EMAIL": kindle,
+        },
+        path=path,
+        template=mail.DIGEST_TEMPLATE,
+    )
+    try:
+        mail.digests(mail.load_config())
+    except mail.SendError as e:
+        print(f"✗ Saved to {path}, but: {e}")
+        return 1
+    print(f"✓ Saved {path}. Mail to the inbox from {senders} now goes into \"{title}\".")
+    if kindle:
+        print(f"  {cfg.get('SMTP_USER')} must be on the Approved Personal Document E-mail List for {kindle}.")
     return 0
 
 

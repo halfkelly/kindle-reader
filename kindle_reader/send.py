@@ -12,6 +12,26 @@ from email.message import EmailMessage
 from pathlib import Path
 
 CONFIG = Path.home() / ".config" / "kindle-reader" / "config.env"
+# Digests, one per person: digests/<id>.env holds that person's ALLOWED_SENDERS and MAGAZINE_NAME
+# (and optionally KINDLE_EMAIL). Everyone emails the same INBOX_ADDRESS; the sender's address
+# decides which digest an email goes into. Everything else is shared, from CONFIG.
+DIGESTS_DIR = CONFIG.parent / "digests"
+DIGEST_KEYS = ("ALLOWED_SENDERS", "MAGAZINE_NAME", "KINDLE_EMAIL")
+DIGEST_TEMPLATE = """\
+# A digest for kindle-reader. Everyone emails the same inbox address (INBOX_ADDRESS in
+# ../config.env); mail from the addresses below goes into this digest.
+
+# Who this digest is for: the addresses they send from (comma-separated). An address can
+# belong to only one digest.
+ALLOWED_SENDERS=
+
+# The magazine's name, e.g. "Sam's Digest". Must differ from your other digests.
+MAGAZINE_NAME=
+
+# Uncomment to deliver this digest to a different Kindle (that Amazon account must approve
+# SMTP_USER from ../config.env as a sender). Default: KINDLE_EMAIL from ../config.env.
+# KINDLE_EMAIL=
+"""
 TEMPLATE = """\
 # kindle-reader email settings. Keep this file private.
 
@@ -30,13 +50,12 @@ SMTP_PASSWORD=
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=465
 
-# Email-in (./kindle --watch): links and files sent to INBOX_ADDRESS from one of the
-# ALLOWED_SENDERS (comma-separated) are added to this month's issue of MAGAZINE_NAME.
-# INBOX_ADDRESS must arrive in SMTP_USER's mailbox; on Gmail, name+kindle@gmail.com does.
+# Email-in (./kindle --watch): links and files sent to INBOX_ADDRESS are added to this month's
+# issue of the sender's digest. INBOX_ADDRESS must arrive in SMTP_USER's mailbox; on Gmail,
+# name+kindle@gmail.com does. Each person's digest (who sends, the magazine's name) is a file in
+# digests/: create one with ./kindle --setup --digest <name>.
 INBOX_ADDRESS=
-ALLOWED_SENDERS=
 IMAP_HOST=imap.gmail.com
-MAGAZINE_NAME=Reading Digest
 """
 REQUIRED = ("KINDLE_EMAIL", "SMTP_USER", "SMTP_PASSWORD")
 
@@ -84,20 +103,96 @@ def ensure_config() -> None:
         CONFIG.chmod(0o600)
 
 
-def load_config() -> dict:
-    ensure_config()
+def read_env(path: Path) -> dict:
     cfg = {}
-    for line in CONFIG.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         key, sep, value = line.partition("=")
         if sep and not key.strip().startswith("#"):
             cfg[key.strip()] = value.strip().strip("\"'")
     return cfg
 
 
-def save_config(updates: dict) -> None:
-    """Set keys in the config file, keeping its comments and other settings."""
+def load_config() -> dict:
     ensure_config()
-    lines = CONFIG.read_text(encoding="utf-8").splitlines()
+    return read_env(CONFIG)
+
+
+def senders(d: dict) -> set[str]:
+    return {a.strip().lower() for a in (d.get("ALLOWED_SENDERS") or "").split(",") if a.strip()}
+
+
+def digests(cfg: dict) -> list[dict]:
+    """Every digest as a complete config: one per digests/<id>.env, in name order.
+
+    A digest sets only its senders, magazine name and (optionally) Kindle; the mailbox, inbox
+    address and sending account are shared. Each gets DIGEST (its id) and LIBRARY_SLUG (its folder
+    under library/). Raises SendError if two digests share a sender or a magazine name.
+
+    An older single-person setup, with ALLOWED_SENDERS in config.env itself, counts as a digest
+    called "main".
+    """
+    from .book import slugify
+
+    found = []
+    if cfg.get("ALLOWED_SENDERS"):
+        found.append({**cfg, "DIGEST": "main", "LIBRARY_SLUG": slugify(magazine_name(cfg))})
+    for path in sorted(DIGESTS_DIR.glob("*.env")):
+        own = {k: v for k, v in read_env(path).items() if k in DIGEST_KEYS and v}
+        gaps = [k for k in ("ALLOWED_SENDERS", "MAGAZINE_NAME") if not own.get(k)]
+        if gaps:
+            raise SendError(f"Digest {path.stem!r} is missing {', '.join(gaps)} in {path}")
+        found.append({**cfg, **own, "DIGEST": path.stem, "LIBRARY_SLUG": slugify(own["MAGAZINE_NAME"])})
+    owner: dict[str, str] = {}
+    for d in found:
+        for address in senders(d):
+            if address in owner:
+                raise SendError(f"{address} is a sender in both the {owner[address]!r} and {d['DIGEST']!r} digests.")
+            owner[address] = d["DIGEST"]
+        if [x["LIBRARY_SLUG"] for x in found].count(d["LIBRARY_SLUG"]) > 1:
+            raise SendError(f"Two digests are called {magazine_name(d)!r}; give each its own MAGAZINE_NAME.")
+    return found
+
+
+def digest_for(sender: str, all_digests: list[dict]) -> dict | None:
+    """The digest whose ALLOWED_SENDERS includes this address, if any."""
+    sender = sender.strip().lower()
+    return next((d for d in all_digests if sender in senders(d)), None)
+
+
+def default_digest(cfg: dict) -> dict:
+    """The only digest; with several, the caller must say which (--digest)."""
+    found = digests(cfg)
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        raise SendError("No digest is set up yet. Create one: ./kindle --setup --digest <name>")
+    names = " or ".join(f"--digest {d['DIGEST']}" for d in found)
+    raise SendError(f"There are {len(found)} digests; say which one with {names}.")
+
+
+def drop_config_keys(keys: tuple, path: Path = CONFIG) -> None:
+    """Remove settings from a config file (e.g. ones that moved into a digest file)."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    kept = [line for line in lines if line.partition("=")[0].strip() not in keys or line.lstrip().startswith("#")]
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    path.chmod(0o600)
+
+
+def pick_digest(cfg: dict, name: str) -> dict:
+    """The digest with this id (digests/<id>.env) or this magazine name."""
+    for d in digests(cfg):
+        if name.lower() in (d["DIGEST"].lower(), magazine_name(d).lower()):
+            return d
+    known = ", ".join(d["DIGEST"] for d in digests(cfg))
+    raise SendError(f"No digest called {name!r}. Known digests: {known}.")
+
+
+def save_config(updates: dict, path: Path = CONFIG, template: str = TEMPLATE) -> None:
+    """Set keys in a config file, keeping its comments and other settings."""
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(template, encoding="utf-8")
+    lines = path.read_text(encoding="utf-8").splitlines()
     done = set()
     for i, line in enumerate(lines):
         key = line.partition("=")[0].strip()
@@ -105,8 +200,8 @@ def save_config(updates: dict) -> None:
             lines[i] = f"{key}={updates[key]}"
             done.add(key)
     lines += [f"{k}={v}" for k, v in updates.items() if k not in done]
-    CONFIG.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    CONFIG.chmod(0o600)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.chmod(0o600)
 
 
 def magazine_name(cfg: dict) -> str:
