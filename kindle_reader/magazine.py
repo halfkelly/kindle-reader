@@ -231,7 +231,7 @@ def _rebuild(folder: Path, name: str, allow_shrink: bool = True) -> tuple[Path, 
     for old in folder.glob("*.epub"):
         if old != epub:
             old.unlink()
-    stats = build(folder, meta, body, epub, start_at_last=True, cover=cover, title_page=True)
+    stats = build(folder, meta, body, epub, start_at_last=True, number_chapters=True, cover=cover, title_page=True)
     stats["articles"] = n
     stats["version"] = version
     if stats["bytes"] > SHRINK_AT and allow_shrink and (folder / "images").is_dir():

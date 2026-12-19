@@ -107,12 +107,14 @@ def build(
     out: Path,
     *,
     start_at_last: bool = False,
+    number_chapters: bool = False,
     cover: bytes | None = None,
     title_page: bool = False,
 ) -> dict:
     """Write the EPUB to `out`. `body` is book.html's <body>; images live in folder/images.
 
     start_at_last: open the book at its newest (last) chapter, for magazine issues.
+    number_chapters: number the chapters in the table of contents ("3. Title"), for magazine issues.
     cover: JPEG bytes to use instead of the generated title cover.
     title_page: add a title page even when there is only one chapter.
     """
@@ -165,7 +167,7 @@ def build(
         label = norm(els[0].text_content())[:120] or f"Chapter {n}"
         chapter_lang = chapter_langs[n - 1] if n <= len(chapter_langs) else text_lang
         files.append((href, page(label, "".join(to_xhtml(e) for e in els), chapter_lang)))
-        toc.append((href, label, subs))
+        toc.append((href, f"{n}. {label}" if number_chapters else label, subs))
     first_chapter = f"text/c{len(chapters) if start_at_last else 1:03d}.xhtml"
 
     book_id = "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, meta.get("key") or title))
