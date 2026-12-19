@@ -222,7 +222,7 @@ def _rebuild(folder: Path, name: str, allow_shrink: bool = True) -> tuple[Path, 
     }
     write_book_html(folder / "book.html", meta, body)
     cover = make_magazine_cover(
-        name, month_name + (f" · Part {part}" if part > 1 else ""), str(year), version, nice_date(today.isoformat())
+        name, month_name + (f" · Part {part}" if part > 1 else ""), str(year), version, nice_date(today.isoformat()), n
     )
     # Amazon may name the document after the file, so the file name is the full title too
     # (plain characters only: "Reading Digest - December 2026 (v4, 15 Dec).epub").

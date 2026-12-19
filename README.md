@@ -48,7 +48,7 @@ Each issue lives in `library/<magazine>/<YYYY-MM>/`:
 - `images/` holds every article's images, prefixed by article number (`a007-img001.jpg`).
 - `book.html`, `cover.jpg` and the `.epub` are regenerated on every change.
 
-The cover shows the digest's name, the month and year, and the version and date of that edition. The book opens at the newest article, so a
+The cover shows the digest's name, the month and year, the version and date of that edition, and how many articles it has. The book opens at the newest article, so a
 resent issue starts where the new reading is. If an issue grows past about 18 MB, its images
 are made smaller. If it would still be too big to email (about 23 MB), new articles continue
 in a "Part 2" of the month. The magazine's name comes from `MAGAZINE_NAME` in its digest file.
