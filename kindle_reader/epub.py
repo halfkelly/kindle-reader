@@ -72,6 +72,18 @@ def esc(s: str) -> str:
     return html.escape(s or "", quote=True)
 
 
+# Send to Kindle turns a book labelled Hindi (dc:language "hi") into fixed pages that look like a
+# PDF: no font size, no reflow. The same text labelled English at the book level, with each chapter
+# still tagged Hindi, arrives as a normal ebook and the Kindle shows it in its own Hindi font
+# (tested December 2026). Other Indic languages are assumed to behave the same way.
+FIXED_PAGE_LANGS = {"hi", "mr", "ne", "sa", "bn", "as", "gu", "pa", "or", "ta", "te", "kn", "ml", "ur"}
+
+
+def valid_lang(value, default: str = "en") -> str:
+    value = (value or "").strip()
+    return value if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", value) else default
+
+
 def page(title: str, body: str, lang: str, css: str = "../style.css") -> str:
     return XHTML.format(lang=lang, title=esc(title), css=css, body=body)
 
@@ -105,9 +117,12 @@ def build(
     title_page: add a title page even when there is only one chapter.
     """
     title = meta.get("title") or "Untitled"
-    lang = meta.get("lang") or "en"
-    if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", lang):
-        lang = "en"
+    text_lang = valid_lang(meta.get("lang"))
+    # A magazine mixes languages: each chapter (article) can carry its own.
+    chapter_langs = [valid_lang(x, text_lang) for x in meta.get("chapter_langs") or []]
+    # The book as a whole is labelled English when its language would make Amazon deliver fixed
+    # pages; the chapters keep their real language (see FIXED_PAGE_LANGS).
+    lang = "en" if text_lang.split("-")[0].lower() in FIXED_PAGE_LANGS else text_lang
 
     # The body may have been edited by hand: clean it again and keep only images that exist.
     clean(body)
@@ -148,7 +163,8 @@ def build(
                 images.add(img.get("src"))
                 img.set("src", "../" + img.get("src"))
         label = norm(els[0].text_content())[:120] or f"Chapter {n}"
-        files.append((href, page(label, "".join(to_xhtml(e) for e in els), lang)))
+        chapter_lang = chapter_langs[n - 1] if n <= len(chapter_langs) else text_lang
+        files.append((href, page(label, "".join(to_xhtml(e) for e in els), chapter_lang)))
         toc.append((href, label, subs))
     first_chapter = f"text/c{len(chapters) if start_at_last else 1:03d}.xhtml"
 
@@ -279,21 +295,35 @@ def opf_doc(meta, title, lang, book_id, files, images, first_chapter, show_toc) 
 
 # ---------------------------------------------------------------- cover
 
-FONT_DIRS = [Path("/mnt/c/Windows/Fonts"), Path("/usr/share/fonts/truetype/dejavu")]
+FONT_DIRS = [
+    Path("/mnt/c/Windows/Fonts"),
+    Path("/usr/share/fonts/truetype/dejavu"),
+    Path("/usr/share/fonts/truetype/noto"),
+    Path("/usr/share/fonts/opentype/noto"),
+    Path("/usr/share/fonts/truetype/lohit-devanagari"),
+]
 SERIF = ["georgia.ttf", "DejaVuSerif.ttf"]
 SERIF_BOLD = ["georgiab.ttf", "DejaVuSerif-Bold.ttf"]
+# Hindi and the other scripts of India: Georgia and DejaVu have none of their letters (they'd show as
+# boxes). "name#n" picks face n of a font collection: Windows' Nirmala UI covers all of them, plus Latin.
+INDIC_TEXT = re.compile(r"[ऀ-෿]")
+INDIC = ["Nirmala.ttc#0", "NotoSansDevanagari-Regular.ttf", "NotoSerifDevanagari-Regular.ttf", "Lohit-Devanagari.ttf"]
+INDIC_BOLD = ["Nirmala.ttc#1", "NotoSansDevanagari-Bold.ttf", "NotoSerifDevanagari-Bold.ttf", "Lohit-Devanagari.ttf"]
 PALETTE = [(38, 50, 56), (58, 44, 64), (36, 58, 48), (72, 44, 40), (34, 46, 72), (64, 58, 38)]
 
 
 def font(names, size, text=""):
     from PIL import ImageFont
 
-    if re.search(r"[^\u0000-ɏ -⁯]", text):
+    if INDIC_TEXT.search(text):
+        names = INDIC_BOLD if names == SERIF_BOLD else INDIC
+    elif re.search(r"[^\u0000-ɏ -⁯]", text):
         names = [n for n in names if n.startswith("DejaVu")]  # Georgia only covers Latin scripts
-    for folder in FONT_DIRS:
-        for name in names:
-            if (folder / name).is_file():
-                return ImageFont.truetype(str(folder / name), size)
+    for name in names:  # first choice first, wherever it is installed
+        file, _, index = name.partition("#")
+        for folder in FONT_DIRS:
+            if (folder / file).is_file():
+                return ImageFont.truetype(str(folder / file), size, index=int(index or 0))
     return ImageFont.load_default(size=size)
 
 
@@ -360,8 +390,9 @@ def make_cover(title: str, meta: dict) -> bytes:
     return buf.getvalue()
 
 
-def make_magazine_cover(name: str, month: str, year: str, latest: list[str], count: int, edition: str = "") -> bytes:
-    """An issue cover: magazine name, the month in big type, and the newest article titles."""
+def make_magazine_cover(name: str, month: str, year: str, version: int, updated: str) -> bytes:
+    """An issue cover: magazine name, the month in big type, and this edition's version and date
+    (so the copies Amazon keeps can be told apart in the Kindle library)."""
     from PIL import Image, ImageDraw
 
     W, H, margin = 1600, 2560, 150
@@ -369,32 +400,23 @@ def make_magazine_cover(name: str, month: str, year: str, latest: list[str], cou
     im = Image.new("RGB", (W, H), bg)
     d = ImageDraw.Draw(im)
     ink, soft, accent = (250, 248, 240), (215, 208, 190), (235, 225, 200)
+
+    def fit(names, size, text):  # largest font up to `size` that fits the width
+        f = font(names, size, text)
+        while f.getlength(text) > W - 2 * margin and f.size > 40:
+            f = font(names, f.size - 6, text)
+        return f
+
     kicker = name.upper()
-    f = font(SERIF_BOLD, 96, kicker)
-    while f.getlength(kicker) > W - 2 * margin and f.size > 40:
-        f = font(SERIF_BOLD, f.size - 6, kicker)
-    d.text((margin, 220), kicker, font=f, fill=accent)
+    d.text((margin, 220), kicker, font=fit(SERIF_BOLD, 96, kicker), fill=accent)
     d.rectangle([margin, 370, W - margin, 380], fill=accent)
-    d.text((margin, 440), month, font=font(SERIF_BOLD, 250, month), fill=ink)
+    d.text((margin, 440), month, font=fit(SERIF_BOLD, 250, month), fill=ink)
     d.text((margin, 720), year, font=font(SERIF, 150, year), fill=soft)
-    y = 1010
-    d.text((margin, y), "IN THIS ISSUE", font=font(SERIF_BOLD, 54), fill=accent)
-    y += 110
-    f = font(SERIF, 64, " ".join(latest))
-    for title in latest:
-        lines = wrap(title, f, W - 2 * margin - 50)
-        if len(lines) > 2:
-            lines = lines[:2]
-            lines[1] = lines[1].rstrip(" ,.;:") + "…"
-        if y + 80 * len(lines) > H - 330:
-            break
-        d.text((margin, y), "•", font=f, fill=accent)
-        for line in lines:
-            d.text((margin + 50, y), line, font=f, fill=ink)
-            y += 80
-        y += 36
-    label = f"{count} article{'s' if count != 1 else ''}" + (f"  ·  {edition}" if edition else "")
-    d.text((margin, H - 250), label, font=font(SERIF, 60, label), fill=soft)
+
+    d.rectangle([margin, H - 820, W - margin, H - 810], fill=accent)
+    label = f"Version {version}"
+    d.text((margin, H - 740), label, font=fit(SERIF_BOLD, 200, label), fill=ink)
+    d.text((margin, H - 440), updated, font=fit(SERIF, 110, updated), fill=soft)
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=88)
     return buf.getvalue()

@@ -188,6 +188,15 @@ def rebuild_folder(folder: Path, name: str) -> tuple[Path, str, dict]:
         return _rebuild(folder.resolve(), name)
 
 
+def main_language(metas: list[dict]) -> str:
+    """The language most of the issue's words are in (the EPUB may still label it English)."""
+    words: dict[str, int] = {}
+    for m in metas:
+        lang = m.get("lang") or "en"
+        words[lang] = words.get(lang, 0) + int(m.get("words") or 0)
+    return max(words, key=words.get) if words else "en"
+
+
 def _rebuild(folder: Path, name: str, allow_shrink: bool = True) -> tuple[Path, str, dict]:
     articles = items(folder)
     metas = [json.loads((a / "meta.json").read_text(encoding="utf-8")) for a in articles]
@@ -206,14 +215,14 @@ def _rebuild(folder: Path, name: str, allow_shrink: bool = True) -> tuple[Path, 
     meta = {
         "title": f"{name} — {label} ({edition})",
         "author": name,
-        "lang": metas[-1].get("lang") or "en",
+        "lang": main_language(metas),
+        "chapter_langs": [m.get("lang") or "en" for m in metas],
         "key": f"{folder.parent.name}-{folder.name}",
         "subtitle": f"Version {version} · {n} article{'s' if n != 1 else ''} · updated {nice_date(today.isoformat())}",
     }
     write_book_html(folder / "book.html", meta, body)
-    latest = [m["title"] for m in reversed(metas)][:5]
     cover = make_magazine_cover(
-        name, month_name + (f" · Part {part}" if part > 1 else ""), str(year), latest, n, edition
+        name, month_name + (f" · Part {part}" if part > 1 else ""), str(year), version, nice_date(today.isoformat())
     )
     # Amazon may name the document after the file, so the file name is the full title too
     # (plain characters only: "Reading Digest - December 2026 (v4, 15 Dec).epub").

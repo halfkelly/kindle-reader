@@ -48,7 +48,7 @@ Each issue lives in `library/<magazine>/<YYYY-MM>/`:
 - `images/` holds every article's images, prefixed by article number (`a007-img001.jpg`).
 - `book.html`, `cover.jpg` and the `.epub` are regenerated on every change.
 
-The cover shows the month and the newest titles. The book opens at the newest article, so a
+The cover shows the digest's name, the month and year, and the version and date of that edition. The book opens at the newest article, so a
 resent issue starts where the new reading is. If an issue grows past about 18 MB, its images
 are made smaller. If it would still be too big to email (about 23 MB), new articles continue
 in a "Part 2" of the month. The magazine's name comes from `MAGAZINE_NAME` in its digest file.
@@ -168,4 +168,12 @@ click the link in that email.
 Pages behind logins or paywalls can't be downloaded, so save them from the browser instead.
 X/Twitter pages need JavaScript and don't convert. Scanned PDFs need OCR, which isn't set up.
 SVG images are skipped. Email carries about 24 MB. Covers use Georgia from Windows when run
-under WSL, otherwise DejaVu Serif if installed.
+under WSL, otherwise DejaVu Serif if installed; titles in Hindi and other Indian scripts use
+Windows' Nirmala UI, otherwise Noto Sans Devanagari if installed.
+
+Hindi and other Indian languages: Send to Kindle turns a book labelled Hindi into fixed, PDF-like
+pages. So each article keeps its own language tag, but the book as a whole is labelled English,
+and the Kindle shows the Hindi text in its own Hindi font as a normal, resizable ebook.
+
+News sites leave buttons and links in the article text ("Sign In", "Advertisement", "Also read: …").
+Paragraphs that consist only of such lines are dropped (`BOILERPLATE` in `sources.py`).

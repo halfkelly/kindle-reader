@@ -186,6 +186,31 @@ JUNK_CLASSES = (
 )
 JUNK_XPATH = " | ".join(f"//*[contains(concat(' ', normalize-space(@class), ' '), ' {c} ')]" for c in JUNK_CLASSES)
 
+# Lines that news sites leave in the article text: buttons, ad labels, "also read" links, end markers.
+# A paragraph is dropped only when its whole text matches.
+BOILERPLATE = re.compile(
+    r"(sign in|log ?in|sign up|subscribe( now)?|advertisement|advertisment|ad|x|close|share( this)?( article)?"
+    r"|follow us( on)?.*|topics:?|tags:?|read more|also read\b.*|recommended( for you)?|trending( now)?"
+    r"|.{0,80}\bclick here to (join|subscribe|follow)\b.*"  # "For more news, click here to join our WhatsApp channel"
+    r"|-+\s*(समाप्त|the end|end)\s*-+"  # "---- समाप्त ----" (Hindi: "the end")
+    # Hindi "also read/see: <other article>". No \b here: Python doesn't count Hindi vowel signs as
+    # word characters, so a word boundary never matches after a word like "पढ़ें".
+    r"|(यह|ये) भी (पढ़ें|पढ़िए|देखें)\s*[:|–-].*)",
+    re.I,
+)
+
+
+def drop_boilerplate(body_html: str) -> str:
+    """Remove paragraphs and list items that are only site furniture (see BOILERPLATE)."""
+    root = lxml.html.fragment_fromstring(body_html, create_parent="div")
+    for el in list(root.iter("p", "div", "li", "h2", "h3", "h4", "h5", "h6", "span")):
+        if el.getparent() is None or el.find(".//img") is not None:
+            continue
+        text = re.sub(r"\s+", " ", el.text_content()).strip()
+        if text and BOILERPLATE.fullmatch(text):
+            el.drop_tree()
+    return "".join(lxml.html.tostring(child, encoding="unicode") for child in root)
+
 
 def article_from_html(raw: str, url: str = "", base: str = "", source: str = "") -> Draft:
     import trafilatura
@@ -210,6 +235,8 @@ def article_from_html(raw: str, url: str = "", base: str = "", source: str = "")
         include_tables=True,
         favor_recall=True,
     )
+    if body:
+        body = drop_boilerplate(body)
     text_len = len(lxml.html.fromstring(body).text_content().strip()) if body else 0
     if text_len < 150:
         raise SourceError(
